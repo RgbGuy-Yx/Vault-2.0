@@ -2,12 +2,13 @@
 
 Anonymous, real-time chat rooms that close after 10 minutes. No accounts.
 
-- Private rooms hold two people, and lock when the second joins.
-- Messages and names are encrypted in the browser with AES-256-GCM. The key is the part of the link after the `#`, which browsers never send to a server.
+- **Private rooms** hold two people, join by link only, and lock when the second joins.
+- **Open rooms** seat up to five strangers at random. They are **not end-to-end encrypted**. Destroying the room or kicking someone takes a majority vote.
+- In private rooms, messages and names are encrypted in the browser with AES-256-GCM. The key is the part of the link after the `#`, which browsers never send to a server.
 - Messages are relayed, never stored. If you're offline when one is sent, you won't get it later.
-- Any participant can destroy the room, which deletes its data and closes it for everyone.
+- Either person can destroy a private room, which deletes its data and closes it for everyone.
 
-The server can still see when messages are sent and how long they are. Until the room locks, anyone with the full link can take the second seat.
+In private rooms the server can still see when messages are sent and how long they are. Until the room locks, anyone with the full link can take the second seat.
 
 ## How it fits together
 
@@ -67,8 +68,9 @@ Every request needs an allowed `Origin`. Types are in `server/src/protocol.ts`.
 | Request | Result |
 |---|---|
 | `POST /api/rooms` | Creates a room and returns the creator's session |
-| `POST /api/rooms/:id/join` | Returns a new participant's session |
-| `POST /api/rooms/:id/destroy` | Needs `Authorization: Bearer <token>` |
+| `POST /api/rooms/:id/join` | Takes a seat in a private room and returns the session |
+| `POST /api/rooms/random/join` | Takes a seat in a random open room, or a new one |
+| `POST /api/rooms/:id/destroy` | Private rooms only. Needs `Authorization: Bearer <token>` |
 | `GET /health` | 200 when connected to Redis. Sends no Redis commands |
 
 The WebSocket is at `/ws`. The first frame must be `{"type":"auth","roomId","token"}`.

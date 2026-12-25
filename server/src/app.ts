@@ -6,7 +6,7 @@ import { Hub } from "./hub.js";
 import { MinuteCounter } from "./limits.js";
 import { log } from "./log.js";
 import type { ApiErrorCode } from "./protocol.js";
-import { Store } from "./store.js";
+import { hashToken, Store } from "./store.js";
 import { isRoomId, isToken, MAX_FRAME_BYTES } from "./validate.js";
 
 const MAX_BODY_BYTES = 1024;
@@ -82,19 +82,23 @@ export async function startServer(config: Config) {
 
     const [, roomId, action] = /^\/api\/rooms\/([^/]+)\/(join|destroy)$/.exec(path) ?? [];
     if (!action) throw new ApiError("not_found");
-    if (!isRoomId(roomId)) throw new ApiError("bad_request");
+    const random = action === "join" && roomId === "random";
+    if (!random && !isRoomId(roomId)) throw new ApiError("bad_request");
     await limit(req, action, config.limits.joinPerMinute);
 
     if (action === "join") {
-      const session = await store.joinRoom(roomId);
+      const session = await store.joinRoom(
+        random ? null : roomId!, clientAddress(req, config.trustProxyHops), config.roomTtlMs,
+      );
       if (session === "gone") throw new ApiError("gone");
       if (session === "full") throw new ApiError("room_full");
+      if (random) hub.releaseSeatLater(session.roomId, hashToken(session.token));
       return { status: 200, body: session };
     }
 
     const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
     if (!isToken(token)) throw new ApiError("unauthorized");
-    const result = await store.destroyRoom(roomId, token);
+    const result = await store.destroyRoom(roomId!, token);
     if (result === "gone") throw new ApiError("gone");
     if (result === "denied") throw new ApiError("unauthorized");
     return { status: 204 };

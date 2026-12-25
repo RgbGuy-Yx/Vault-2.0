@@ -2,7 +2,7 @@ import type { ApiErrorCode, Session } from "@/server/src/protocol";
 import { API_URL } from "./config";
 import { randomName } from "../server/src/names";
 import { exportKey, generateKey } from "./crypto";
-import { roomPath } from "./room-link";
+import { OPEN_ROOM, roomPath } from "./room-link";
 import { saveSession } from "./session";
 
 const TIMEOUT_MS = 10_000;
@@ -46,6 +46,13 @@ const withName = (session: Session): Session => ({ ...session, name: randomName(
 
 export const joinRoom = async (apiUrl: string, roomId: string) =>
   withName((await (await post(apiUrl, `/${roomId}/join`)).json()) as Session);
+
+/** Takes a seat in a random open room, and returns the path to open. */
+export async function joinOpenRoom(): Promise<string> {
+  const session = (await (await post(API_URL, "/random/join")).json()) as Session;
+  saveSession(session);
+  return roomPath(session.roomId, OPEN_ROOM);
+}
 
 export const destroyRoom = async (apiUrl: string, roomId: string, token: string) => {
   await post(apiUrl, `/${roomId}/destroy`, token);

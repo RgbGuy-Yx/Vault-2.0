@@ -8,6 +8,7 @@ export type Session = {
   token: string;
   /** Empty for private rooms: names travel inside the encrypted messages. */
   name: string;
+  open: boolean;
   expiresAt: number;
   /** Server clock, so the browser can correct its countdown. */
   now: number;
@@ -28,7 +29,9 @@ export type ClientFrame =
   /** Must be the first frame on every socket. */
   | { type: "auth"; roomId: string; token: string }
   /** `cid` is a UUID chosen by the sender; a retry reuses it. */
-  | { type: "send"; cid: string; body: string };
+  | { type: "send"; cid: string; body: string }
+  /** Open rooms only. `target` is a participant ID to kick, or "room" to destroy. */
+  | { type: "vote"; target: string };
 
 export type ChatFrame = {
   type: "message";
@@ -38,6 +41,14 @@ export type ChatFrame = {
   name: string;
   body: string;
   at: number;
+};
+
+/** Sent whenever people or votes change. `votes` counts them by target. */
+export type RoomFrame = {
+  type: "room";
+  rev: number;
+  people: { id: string; name: string }[];
+  votes: Record<string, number>;
 };
 
 export type ServerFrame =
@@ -51,12 +62,13 @@ export type ServerFrame =
       seq: number;
     }
   | ChatFrame
+  | RoomFrame
   | { type: "ack"; cid: string; seq: number; at: number }
-  | { type: "error"; code: "rate_limited" | "unavailable"; cid: string }
+  | { type: "error"; code: "rate_limited" | "unavailable"; cid: string | "vote" }
   | { type: "closed"; reason: CloseReason };
 
 /**
  * `gone`: no such room now. It expired, was destroyed or never existed.
  * `full`: every seat is taken.
  */
-export type CloseReason = "expired" | "destroyed" | "gone" | "full";
+export type CloseReason = "expired" | "destroyed" | "gone" | "full" | "kicked";

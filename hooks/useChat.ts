@@ -5,12 +5,12 @@ import { ChatClient, type ChatState } from "@/lib/chat-client";
 import { API_URL, WS_URL } from "@/lib/config";
 import { clearSession, loadSession, saveSession } from "@/lib/session";
 
-/** Connects while mounted. Waits until the room's key is available. */
-export function useChat(roomId: string, key: CryptoKey | null) {
+/** Connects while mounted. In private rooms, waits until the key is available. */
+export function useChat(roomId: string, key: CryptoKey | null, open: boolean) {
   const [chat, setChat] = useState<{ client: ChatClient; state: ChatState } | null>(null);
 
   useEffect(() => {
-    if (!key) return;
+    if (!key && !open) return;
     const client = new ChatClient({
       apiUrl: API_URL,
       wsUrl: WS_URL,
@@ -30,7 +30,7 @@ export function useChat(roomId: string, key: CryptoKey | null) {
       unsubscribe();
       client.stop();
     };
-  }, [roomId, key]);
+  }, [roomId, key, open]);
 
   return chat;
 }

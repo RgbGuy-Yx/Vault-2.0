@@ -1,4 +1,4 @@
-import type { ChatFrame, ClientFrame, CloseReason, ServerFrame, Session } from "@/server/src/protocol";
+import type { ChatFrame, ClientFrame, CloseReason, RoomFrame, ServerFrame, Session } from "@/server/src/protocol";
 import { ApiFailure, destroyRoom, joinRoom } from "./api";
 import { decrypt, encrypt } from "./crypto";
 
@@ -13,6 +13,8 @@ export type ChatMessage = {
   kind: "chat" | "system";
   /** Sort order: the server's sequence number, or Infinity until confirmed. */
   order: number;
+  /** Participant ID. Empty for system messages. */
+  from: string;
   sender: string;
   body: string;
   at: number;
@@ -29,6 +31,10 @@ export type ChatState = {
   name: string | null;
   /** In this device's clock, corrected for any difference from the server's. */
   expiresAt: number | null;
+  /** This participant's ID. */
+  me: string | null;
+  people: RoomFrame["people"];
+  votes: RoomFrame["votes"];
   messages: ChatMessage[];
   /** Why the last connection attempt or destroy failed, if it did. */
   notice: string | null;
@@ -38,7 +44,8 @@ export type ChatOptions = {
   apiUrl: string;
   wsUrl: string;
   roomId: string;
-  key: CryptoKey;
+  /** Null for open rooms, which are not encrypted. */
+  key: CryptoKey | null;
   sessions: {
     load(roomId: string): Session | null;
     save(session: Session): void;
@@ -60,7 +67,8 @@ export function backoffDelay(attempt: number, random = Math.random()): number {
  */
 export class ChatClient {
   private state: ChatState = {
-    phase: "connecting", closedReason: null, name: null, expiresAt: null, messages: [], notice: null,
+    phase: "connecting", closedReason: null, name: null, expiresAt: null, me: null, people: [], votes: {}, messages: [],
+    notice: null,
   };
   private readonly listeners = new Set<() => void>();
   private session: Session | null;
@@ -78,7 +86,9 @@ export class ChatClient {
   private inbox: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: ChatOptions) {
-    this.session = options.sessions.load(options.roomId);
+    const saved = options.sessions.load(options.roomId);
+    // The URL decides whether to encrypt. Never reuse a seat from the other kind of room.
+    this.session = saved?.open === !options.key ? saved : null;
   }
 
   getState = (): ChatState => this.state;
@@ -112,7 +122,8 @@ export class ChatClient {
     const cid = crypto.randomUUID();
     this.update({
       messages: [...this.state.messages, {
-        key: cid, kind: "chat", order: Infinity, sender: "You", body, at: Date.now(), mine: true, status: "sending",
+        key: cid, kind: "chat", order: Infinity, from: this.session?.participantId ?? "",
+        sender: "You", body, at: Date.now(), mine: true, status: "sending",
       }],
     });
     this.transmit(cid, body);
@@ -125,6 +136,12 @@ export class ChatClient {
     if (message?.status !== "failed" || this.state.phase !== "online") return;
     this.patch(cid, { status: "sending", error: undefined });
     this.transmit(cid, message.body);
+  }
+
+  vote(target: string): void {
+    if (!this.socket || this.state.phase !== "online") return;
+    this.update({ notice: null });
+    this.transmitFrame(this.socket, { type: "vote", target });
   }
 
   async destroy(): Promise<void> {
@@ -141,6 +158,11 @@ export class ChatClient {
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
+    if (!this.session && !this.options.key) {
+      // Open rooms are joined from the home page. This seat is gone.
+      this.finish("gone");
+      return;
+    }
     if (!this.session) {
       this.joining = true;
       try {
@@ -217,10 +239,17 @@ export class ChatClient {
         this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
         this.inbox = this.inbox.then(() => this.show(frame));
         break;
+      case "room":
+        this.update({ people: frame.people, votes: frame.votes });
+        break;
       case "ack":
         this.confirm(frame.cid, frame.seq, frame.at);
         break;
       case "error":
+        if (frame.cid === "vote") {
+          this.update({ notice: "Your vote wasn't counted. Try again." });
+          break;
+        }
         this.fail(frame.cid, frame.code === "rate_limited"
           ? "You're sending too fast. Wait a moment."
           : "The server couldn't send this.");
@@ -247,12 +276,12 @@ export class ChatClient {
       messages.push(this.systemMessage("Reconnected. Messages sent while you were offline can't be recovered.", frame.seq));
     }
     this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
-    this.update({ phase: "online", name, expiresAt, notice: null, messages: sorted(messages) });
+    this.update({ phase: "online", name, me: frame.participantId, expiresAt, notice: null, messages: sorted(messages) });
   }
 
   private systemMessage(body: string, afterSeq: number): ChatMessage {
     return {
-      key: crypto.randomUUID(), kind: "system", order: afterSeq + 0.5, sender: "Vault", body,
+      key: crypto.randomUUID(), kind: "system", order: afterSeq + 0.5, from: "", sender: "Vault", body,
       at: Date.now(), mine: false, status: "sent",
     };
   }
@@ -266,21 +295,21 @@ export class ChatClient {
     const key = `${frame.from}:${frame.cid}`;
     if (this.find(key)) return;
 
-    let name = "Unknown";
-    let body: string;
-    try {
+    let { name, body } = frame;
+    if (this.options.key) try {
       const plain = await decrypt(this.options.key, frame.body);
       const split = plain.indexOf("\n");
       name = plain.slice(0, split);
       body = plain.slice(split + 1);
     } catch {
+      name = "Unknown";
       body = "[This message couldn't be decrypted]";
     }
     if (this.stopped) return;
     const mine = frame.from === this.session?.participantId;
     this.update({
       messages: sorted([...this.state.messages, {
-        key, kind: "chat", order: frame.seq, sender: mine ? "You" : name, body, at: frame.at, mine, status: "sent",
+        key, kind: "chat", order: frame.seq, from: frame.from, sender: mine ? "You" : name, body, at: frame.at, mine, status: "sent",
         payload: frame.body,
       }]),
     });
@@ -295,7 +324,8 @@ export class ChatClient {
 
     this.outbox = this.outbox.then(async () => {
       // Names never contain a newline, so the first one ends the name.
-      const payload = await encrypt(this.options.key, `${this.session?.name}\n${body}`);
+      const { key } = this.options;
+      const payload = key ? await encrypt(key, `${this.session?.name}\n${body}`) : body;
       this.patch(cid, { payload });
       // The connection may have dropped while encrypting.
       if (!this.ackTimers.has(cid) || !this.socket) return;
@@ -338,7 +368,7 @@ export class ChatClient {
     this.stop();
     this.options.sessions.clear(this.options.roomId);
     this.session = null;
-    this.update({ phase: "closed", closedReason: reason, messages: [], notice: null, expiresAt: null });
+    this.update({ phase: "closed", closedReason: reason, messages: [], people: [], votes: {}, notice: null, expiresAt: null });
   }
 
   private update(change: Partial<ChatState>): void {

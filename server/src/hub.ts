@@ -1,11 +1,14 @@
+import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import { TokenBucket } from "./limits.js";
 import { log } from "./log.js";
-import type { ChatFrame, CloseReason, ServerFrame } from "./protocol.js";
+import type { ChatFrame, CloseReason, RoomFrame, ServerFrame } from "./protocol.js";
 import type { ChannelEvent, Member, Store } from "./store.js";
-import { parseFrame } from "./validate.js";
+import { isBody, parseFrame } from "./validate.js";
 
 const AUTH_TIMEOUT_MS = 10_000;
+/** How long an open-room seat is kept for someone who disconnected. */
+const SEAT_GRACE_MS = 30_000;
 const PING_INTERVAL_MS = 25_000;
 const MAX_BUFFERED_BYTES = 1024 * 1024;
 const MAX_SOCKETS_PER_PARTICIPANT = 5;
@@ -21,14 +24,17 @@ export const CloseCode = {
 } as const;
 
 type Connection = {
+  id: string;
   socket: WebSocket;
   alive: boolean;
   rejected: number;
   authTimer: NodeJS.Timeout;
   room?: LocalRoom;
   member?: Member;
-  /** Messages that arrive while the token is being checked. */
-  held: ChatFrame[];
+  /** Version of the people and votes when this socket joined. Older ones are ignored. */
+  rev: number;
+  /** Frames that arrive while the token is being checked. */
+  held: (ChatFrame | RoomFrame)[];
   /** Keeps one participant's sends in order. */
   queue: Promise<void>;
 };
@@ -54,9 +60,11 @@ export class Hub {
 
   accept(socket: WebSocket): void {
     const connection: Connection = {
+      id: randomUUID(),
       socket,
       alive: true,
       rejected: 0,
+      rev: 0,
       held: [],
       queue: Promise.resolve(),
       authTimer: setTimeout(() => socket.close(CloseCode.TRY_LATER), AUTH_TIMEOUT_MS),
@@ -98,12 +106,13 @@ export class Hub {
       });
       return;
     }
-    if (frame?.type !== "send" || !member || !room) {
+    if (!frame || frame.type === "auth" || !member || !room ||
+      (frame.type === "send" && !isBody(frame.body, member.open))) {
       socket.close(CloseCode.POLICY);
       return;
     }
 
-    const { cid, body } = frame;
+    const cid = frame.type === "send" ? frame.cid : "vote";
     if (!this.bucketFor(room, member).take()) {
       connection.rejected += 1;
       if (connection.rejected > MAX_CONSECUTIVE_REJECTIONS) socket.close(CloseCode.POLICY);
@@ -111,14 +120,19 @@ export class Hub {
       return;
     }
     connection.rejected = 0;
-    connection.queue = connection.queue.then(() => this.publish(connection, room, member, cid, body));
+    connection.queue = connection.queue.then(() => frame.type === "send"
+      ? this.publish(connection, room, member, cid, frame.body)
+      : this.store.vote(room.id, member.tokenHash, frame.target).catch((error) => {
+        log("vote_failed", error);
+        this.send(connection, { type: "error", code: "unavailable", cid });
+      }));
   }
 
   private async authenticate(connection: Connection, roomId: string, token: string): Promise<void> {
     // Subscribe first and hold messages, so none fall between the check and the welcome.
     const room = this.enter(connection, roomId);
     await room.subscribed;
-    const access = await this.store.authenticate(roomId, token);
+    const access = await this.store.authenticate(roomId, token, connection.id);
     if (connection.room !== room || connection.socket.readyState !== WebSocket.OPEN) return;
 
     if (access.status !== "ok") {
@@ -127,7 +141,7 @@ export class Hub {
       return;
     }
 
-    const { member, expiresAt, seq } = access;
+    const { member, expiresAt, seq, rev } = access;
     const own = [...room.connections].filter((c) => c.member?.participantId === member.participantId);
     if (own.length >= MAX_SOCKETS_PER_PARTICIPANT) {
       connection.socket.close(CloseCode.TRY_LATER);
@@ -136,10 +150,13 @@ export class Hub {
 
     clearTimeout(connection.authTimer);
     connection.member = member;
+    connection.rev = rev;
     room.expiryTimer ??= setTimeout(() => this.closeRoom(room, "expired"), expiresAt - Date.now());
-    this.send(connection, { type: "welcome", ...member, expiresAt, now: Date.now(), seq });
+    this.send(connection, {
+      type: "welcome", participantId: member.participantId, name: member.name, expiresAt, now: Date.now(), seq,
+    });
     for (const frame of connection.held) {
-      if (frame.seq > seq) this.send(connection, frame);
+      if (frame.type === "room" || frame.seq > seq) this.deliver(connection, frame);
     }
     connection.held = [];
   }
@@ -149,7 +166,7 @@ export class Hub {
   ): Promise<void> {
     try {
       const at = Date.now();
-      const seq = await this.store.publish(room.id, {
+      const seq = await this.store.publish(room.id, member.tokenHash, {
         cid, body, at, from: member.participantId, name: member.name,
       });
       if (seq === null) this.dismiss(connection, "gone");
@@ -167,10 +184,34 @@ export class Hub {
       this.closeRoom(room, "destroyed");
       return;
     }
-    for (const connection of room.connections) {
-      if (connection.member) this.send(connection, event.frame);
+    for (const connection of [...room.connections]) {
+      if (connection.member) this.deliver(connection, event.frame);
       else connection.held.push(event.frame);
     }
+  }
+
+  private deliver(connection: Connection, frame: ChatFrame | RoomFrame): void {
+    if (frame.type === "room") {
+      if (frame.rev < connection.rev) return;
+      if (!frame.people.some(({ id }) => id === connection.member?.participantId)) {
+        this.dismiss(connection, "kicked");
+        return;
+      }
+    }
+    this.send(connection, frame);
+  }
+
+  /**
+   * shortcut: timers live in this process, so if it stops, the seats of people
+   * who don't come back stay taken until the room expires. Move them to Redis if
+   * restarts become frequent.
+   */
+  releaseSeatLater(roomId: string, tokenHash: string, connectionId = ""): void {
+    setTimeout(() => {
+      const here = [...(this.rooms.get(roomId)?.connections ?? [])];
+      if (here.some(({ member }) => member?.tokenHash === tokenHash)) return;
+      this.store.leave(roomId, tokenHash, connectionId).catch((error) => log("leave_failed", error));
+    }, SEAT_GRACE_MS).unref();
   }
 
   private closeRoom(room: LocalRoom, reason: CloseReason): void {
@@ -200,8 +241,9 @@ export class Hub {
   }
 
   private leave(connection: Connection): void {
-    const { room } = connection;
+    const { room, member } = connection;
     if (!room) return;
+    if (member?.open) this.releaseSeatLater(room.id, member.tokenHash, connection.id);
     connection.room = undefined;
     connection.member = undefined;
     room.connections.delete(connection);

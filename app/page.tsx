@@ -1,9 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { createRoom, errorText } from "@/lib/api";
+import { createRoom, errorText, joinOpenRoom } from "@/lib/api";
 import { parseRoomLink } from "@/lib/room-link";
 
 const fadeUp = {
@@ -71,16 +71,20 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleCreateRoom = async () => {
+  const adultNotice = useRef<HTMLDialogElement>(null);
+
+  const openRoom = async (enter: () => Promise<string>) => {
     setLoading(true);
     setError(null);
     try {
-      router.push(await createRoom());
+      router.push(await enter());
     } catch (err: unknown) {
       setError(errorText(err));
       setLoading(false);
     }
   };
+
+  const handleCreateRoom = () => openRoom(createRoom);
 
   const handleOpenLink = (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,7 +168,14 @@ export default function Home() {
               disabled={loading}
               className="h-12 bg-[#ff5248] px-8 text-[11px] font-semibold uppercase tracking-[0.14em] text-black disabled:opacity-60"
             >
-              {loading ? "Creating..." : "Create Private Room"}
+              {loading ? "Opening..." : "Create Private Room"}
+            </button>
+            <button
+              onClick={() => adultNotice.current?.showModal()}
+              disabled={loading}
+              className="h-12 border border-[#ff5248] px-8 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#ff5248] disabled:opacity-60"
+            >
+              Join a Room
             </button>
             <a
               href="#how"
@@ -373,6 +384,26 @@ export default function Home() {
           </button>
         </motion.div>
       </section>
+      <dialog
+        ref={adultNotice}
+        aria-labelledby="adult-title"
+        className="m-auto w-[90%] max-w-md border border-[#ff5248] bg-[#090909] p-6 text-white backdrop:bg-black/80"
+      >
+        <h2 id="adult-title" className="font-display text-3xl">18+ only</h2>
+        <p className="mt-4 text-sm leading-6 text-zinc-300">
+          You&apos;ll join a random room with strangers, and what they say isn&apos;t moderated.
+          Don&apos;t share personal details. Open rooms are not end-to-end encrypted.
+        </p>
+        <form method="dialog" className="mt-6 flex justify-end gap-3">
+          <button className="h-11 border border-[#32363d] px-5 text-sm">Cancel</button>
+          <button
+            onClick={() => void openRoom(joinOpenRoom)}
+            className="h-11 bg-[#ff5248] px-5 text-sm font-semibold text-black"
+          >
+            I&apos;m 18 or older, join
+          </button>
+        </form>
+      </dialog>
     </main>
   );
 }

@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { Redis } from "ioredis";
 import { WebSocket } from "ws";
 import { backoffDelay, ChatClient, type ChatMessage } from "../../lib/chat-client";
 import { exportKey, generateKey } from "../../lib/crypto";
 import { parseRoomLink } from "../../lib/room-link";
 import { randomName } from "../src/names.js";
 import type { Session } from "../src/protocol.js";
-import { create, destroy, newAddress, ORIGIN, REDIS_URL, relay, start, until, untilHealthy } from "./helpers.js";
+import { create, destroy, newAddress, ORIGIN, post, REDIS_URL, relay, start, until, untilHealthy } from "./helpers.js";
 
 // Browsers add the Origin header themselves; Node needs it set.
 const plainFetch = globalThis.fetch;
@@ -263,6 +264,20 @@ test("the server never receives private message text, names or the key", async (
       assert.ok(!everything.includes(encoded));
     }
   }
+});
+
+test("50 simultaneous joins to open rooms admit exactly 5 each", async (t) => {
+  const { url } = await start(t);
+  const redis = new Redis(REDIS_URL);
+  t.after(() => redis.disconnect());
+  await redis.del("open"); // Leftovers from an earlier run.
+
+  const joins = await Promise.all(Array.from({ length: 50 }, () => post(url, "/api/rooms/random/join")));
+  const sessions = (await Promise.all(joins.map((res) => res.json()))) as Session[];
+  const seats = new Map<string, number>();
+  for (const { roomId } of sessions) seats.set(roomId, (seats.get(roomId) ?? 0) + 1);
+  assert.deepEqual([...seats.values()], Array(10).fill(5));
+  assert.equal(await redis.hget(`room:${sessions[0]!.roomId}`, "members"), "5");
 });
 
 test("a rejected token joins again instead of giving up", async (t) => {

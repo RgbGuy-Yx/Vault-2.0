@@ -1,6 +1,9 @@
 const ROOM_PATH = /^\/room\/([A-Za-z0-9_-]{8})\/?$/;
 const KEY = /^[A-Za-z0-9_-]{43}$/;
 
+/** Stands where the key would be in the URL of an open room. */
+export const OPEN_ROOM = "open";
+
 export const roomPath = (roomId: string, key: string) => `/room/${roomId}#${key}`;
 
 /** Returns the in-app path for a complete room link, or null. */

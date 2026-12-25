@@ -10,6 +10,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
  */
 const BODY = /^[A-Za-z0-9_-]{39,16054}$/;
 
+/** Open rooms carry plain text. Private rooms accept only ciphertext. */
+export const isBody = (body: string, open: boolean) =>
+  open ? body.length <= 4000 && body.trim() !== "" : BODY.test(body);
+
 export const MAX_FRAME_BYTES = 17 * 1024;
 
 export const isRoomId = (value: unknown): value is string => typeof value === "string" && ROOM_ID.test(value);
@@ -24,10 +28,11 @@ export function parseFrame(raw: string): ClientFrame | null {
   }
   if (typeof frame !== "object" || frame === null) return null;
 
-  const { type, roomId, token, cid, body } = frame as Record<string, unknown>;
+  const { type, roomId, token, cid, body, target } = frame as Record<string, unknown>;
   if (type === "auth" && isRoomId(roomId) && isToken(token)) return { type, roomId, token };
-  if (type === "send" && typeof cid === "string" && UUID.test(cid) && typeof body === "string" && BODY.test(body)) {
+  if (type === "send" && typeof cid === "string" && UUID.test(cid) && typeof body === "string") {
     return { type, cid, body };
   }
+  if (type === "vote" && typeof target === "string" && (target === "room" || UUID.test(target))) return { type, target };
   return null;
 }

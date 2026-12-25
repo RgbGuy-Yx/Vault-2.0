@@ -1,13 +1,13 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { MessageList } from "@/components/MessageList";
 import { useChat, useRemaining } from "@/hooks/useChat";
 import { createRoom, errorText } from "@/lib/api";
 import type { ChatMessage, ChatState } from "@/lib/chat-client";
 import { importKey } from "@/lib/crypto";
-import { roomPath } from "@/lib/room-link";
+import { OPEN_ROOM, roomPath } from "@/lib/room-link";
 import type { CloseReason } from "@/server/src/protocol";
 
 const ROOM_LIFETIME_MS = 10 * 60 * 1000;
@@ -49,7 +49,7 @@ function useRoomKey() {
   const [imported, setImported] = useState<{ hash: string; key: CryptoKey | null } | null>(null);
 
   useEffect(() => {
-    if (hash === null) return;
+    if (hash === null || hash === OPEN_ROOM) return;
     let current = true;
     const finish = (key: CryptoKey | null) => {
       if (current) setImported({ hash, key });
@@ -61,20 +61,27 @@ function useRoomKey() {
   }, [hash]);
 
   const ready = imported !== null && imported.hash === hash;
-  return { hash, key: ready ? imported.key : null, missing: ready && imported.key === null };
+  return { hash, open: hash === OPEN_ROOM, key: ready ? imported.key : null, missing: ready && imported.key === null };
 }
 
 export default function RoomPage() {
   const params = useParams();
   const router = useRouter();
   const roomId = String(params.id ?? "");
-  const { hash, key, missing: keyMissing } = useRoomKey();
+  const { hash, open, key, missing: keyMissing } = useRoomKey();
 
-  const chat = useChat(roomId, key);
+  const chat = useChat(roomId, key, open);
   const client = chat?.client;
   const state = chat?.state;
   const phase = state?.phase ?? "connecting";
-  const messages = state?.messages ?? NO_MESSAGES;
+  const [muted, setMuted] = useState<string[]>([]);
+  const allMessages = state?.messages ?? NO_MESSAGES;
+  const messages = useMemo(() => allMessages.filter((m) => !muted.includes(m.from)), [allMessages, muted]);
+  const people = state?.people ?? [];
+  const others = people.filter(({ id }) => id !== state?.me);
+  const votesNeeded = Math.floor(people.length / 2) + 1;
+  const tally = (target: string) => `${state?.votes[target] ?? 0}/${votesNeeded}`;
+  const destroyLabel = open ? `Vote to destroy ${tally("room")}` : "Destroy_Session";
   const online = phase === "online";
   const remainingMs = useRemaining(state?.expiresAt ?? null);
   const timeKnown = state?.expiresAt != null;
@@ -136,7 +143,8 @@ export default function RoomPage() {
 
   const handleDestroyRoom = () => {
     setConfirmingDestroy(false);
-    void client?.destroy();
+    if (open) client?.vote("room");
+    else void client?.destroy();
   };
 
   const createNewRoom = async () => {
@@ -165,7 +173,7 @@ export default function RoomPage() {
             </div>
           </div>
           <div className="flex items-center gap-3 font-mono text-xs uppercase tracking-[0.18em] text-[#ff3434]">
-            <span className="hidden md:inline">Private_Link</span>
+            <span className="hidden md:inline">{open ? "Open_Room" : "Private_Link"}</span>
             <button
               onClick={() => router.push("/")}
               className="border border-[#3b1111] px-3 py-2 hover:border-[#ff3434]"
@@ -207,7 +215,8 @@ export default function RoomPage() {
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2 px-4 pb-3 md:px-6 md:pb-0">
-                <label className="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
+                {open && <strong className="font-mono text-[10px] text-amber-300">Not end-to-end encrypted</strong>}
+                <label className={`${open ? "hidden" : "flex"} items-center gap-2 font-mono text-[10px] text-zinc-400`}>
                   <input
                     type="checkbox"
                     checked={showPayload}
@@ -222,7 +231,7 @@ export default function RoomPage() {
                 <button
                   onClick={copyLink}
                   disabled={!key}
-                  className="lg:hidden disabled:opacity-40 border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] active:bg-[#ff3434] active:text-black"
+                  className="lg:hidden disabled:hidden border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] active:bg-[#ff3434] active:text-black"
                 >
                   {didCopy ? "Copied" : "Copy link"}
                 </button>
@@ -246,7 +255,7 @@ export default function RoomPage() {
                 disabled={!state?.name || phase === "closed"}
                 className="h-11 border border-[#ff3434] font-mono text-xs font-bold uppercase tracking-[0.18em] text-[#ff3434] disabled:cursor-not-allowed disabled:opacity-40"
               >
-                Destroy_Session
+                {destroyLabel}
               </button>
             </div>
 
@@ -282,6 +291,37 @@ export default function RoomPage() {
                   />
                 ) : (
                   <>
+                    {people.length > 0 && (
+                      <section aria-label="People" className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-[#3b1111] bg-black px-4 py-2 font-mono text-xs text-zinc-400 md:px-6">
+                        <p role="status">
+                          {others.length === 0 ? "1 person. Waiting for someone to join..." : `${people.length} people`}
+                        </p>
+                        {open && others.map(({ id, name }) => (
+                          <div key={id} className="flex items-center gap-2">
+                            <span className="text-[#ff3434]">{name}</span>
+                            <button
+                              aria-label={`Mute ${name}`}
+                              aria-pressed={muted.includes(id)}
+                              onClick={() => setMuted(muted.includes(id) ? muted.filter((m) => m !== id) : [...muted, id])}
+                              className="border border-[#3b1111] px-2 py-1"
+                            >
+                              {muted.includes(id) ? "Muted" : "Mute"}
+                            </button>
+                            {/* You can't vote on yourself, so two people can never reach a majority. */}
+                            {people.length > 2 && (
+                              <button
+                                aria-label={`Vote to kick ${name}, ${tally(id)} votes`}
+                                disabled={!online}
+                                onClick={() => client?.vote(id)}
+                                className="border border-[#3b1111] px-2 py-1 disabled:opacity-40"
+                              >
+                                Kick {tally(id)}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </section>
+                    )}
                     <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-12 md:px-8">
                       {messages.length === 0 ? (
                         <div className="flex min-h-full items-center justify-center text-center animate-in">
@@ -376,7 +416,7 @@ export default function RoomPage() {
                     <button
                       onClick={copyLink}
                       disabled={!key}
-                      className="mt-3 inline-flex h-10 items-center justify-center border border-[#3b1111] px-4 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#ff3434] transition-colors hover:border-[#ff3434] hover:bg-[#ff3434]/10 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="mt-3 inline-flex disabled:hidden h-10 items-center justify-center border border-[#3b1111] px-4 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#ff3434] transition-colors hover:border-[#ff3434] hover:bg-[#ff3434]/10 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       {didCopy ? "Copied" : "Copy link"}
                     </button>
@@ -429,7 +469,7 @@ export default function RoomPage() {
                 disabled={!state?.name || phase === "closed"}
                 className="h-16 w-full border-2 border-[#ff3434] font-display text-lg font-bold uppercase tracking-[0.2em] text-[#ff3434] shadow-[0_0_28px_rgba(255,52,52,0.18)] hover:bg-[#ff3434] hover:text-black disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
               >
-                Destroy_Session
+                {destroyLabel}
               </button>
             </div>
           </aside>
@@ -454,9 +494,10 @@ export default function RoomPage() {
               Destructive_Command
             </p>
             <h2 className="mt-3 font-display text-3xl uppercase">
-              Destroy this room?
+              {open ? "Vote to destroy this room?" : "Destroy this room?"}
             </h2>
             <p className="mt-4 text-sm leading-6 text-zinc-400">
+              {open && `It takes ${votesNeeded} of ${people.length} people to agree. `}
               The room closes for everyone and its data is deleted. This cannot be undone.
             </p>
             <div className="mt-6 flex justify-end gap-3">
@@ -470,7 +511,7 @@ export default function RoomPage() {
                 onClick={handleDestroyRoom}
                 className="h-11 bg-[#ff3434] px-5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-black hover:bg-red-500 transition-colors"
               >
-                Destroy Room
+                {open ? "Vote" : "Destroy Room"}
               </button>
             </div>
           </div>
@@ -513,10 +554,17 @@ function FinalState({
       action: "Create New Room",
       onAction: onCreateNewRoom,
     },
+    kicked: {
+      eyebrow: "Removed",
+      title: "You were voted out.",
+      body: "Most people in the room voted to remove you.",
+      action: "Return Home",
+      onAction: onGoHome,
+    },
     gone: {
       eyebrow: "Room not found",
       title: "This room is gone.",
-      body: "It may have expired, been destroyed, or never existed.",
+      body: "It may have expired, been destroyed or never existed. Open rooms also give up your seat if you are away too long.",
       action: "Return Home",
       onAction: onGoHome,
     },
