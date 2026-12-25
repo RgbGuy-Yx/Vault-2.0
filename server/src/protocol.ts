@@ -6,6 +6,7 @@ export type Session = {
   roomId: string;
   participantId: string;
   token: string;
+  /** Empty for private rooms: names travel inside the encrypted messages. */
   name: string;
   expiresAt: number;
   /** Server clock, so the browser can correct its countdown. */
@@ -54,5 +55,8 @@ export type ServerFrame =
   | { type: "error"; code: "rate_limited" | "unavailable"; cid: string }
   | { type: "closed"; reason: CloseReason };
 
-/** `gone`: no such room now. It expired, was destroyed or never existed. */
-export type CloseReason = "expired" | "destroyed" | "gone";
+/**
+ * `gone`: no such room now. It expired, was destroyed or never existed.
+ * `full`: every seat is taken.
+ */
+export type CloseReason = "expired" | "destroyed" | "gone" | "full";

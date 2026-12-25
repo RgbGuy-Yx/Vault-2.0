@@ -2,11 +2,12 @@
 
 Anonymous, real-time chat rooms that close after 10 minutes. No accounts.
 
-- Text is encrypted in the browser with AES-256-GCM. The key is the part of the link after the `#`, which browsers never send to a server.
+- Private rooms hold two people, and lock when the second joins.
+- Messages and names are encrypted in the browser with AES-256-GCM. The key is the part of the link after the `#`, which browsers never send to a server.
 - Messages are relayed, never stored. If you're offline when one is sent, you won't get it later.
 - Any participant can destroy the room, which deletes its data and closes it for everyone.
 
-The server can still see who is in a room (random names), when messages are sent and how long they are. Anyone with the full link can join and read new messages.
+The server can still see when messages are sent and how long they are. Until the room locks, anyone with the full link can take the second seat.
 
 ## How it fits together
 

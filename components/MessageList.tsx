@@ -10,10 +10,12 @@ function formatTime(timestamp: number) {
 export const MessageList = memo(function MessageList({
   messages,
   canRetry,
+  showPayload,
   onRetry,
 }: {
   messages: ChatMessage[];
   canRetry: boolean;
+  showPayload: boolean;
   onRetry: (key: string) => void;
 }) {
   return (
@@ -39,8 +41,16 @@ export const MessageList = memo(function MessageList({
                 <span className="text-[#ff3434]">{message.sender}</span>
                 <time>{formatTime(message.at)}</time>
               </div>
-              <div className="border border-[#ff3434] bg-[#121212]/95 px-5 py-4 text-base leading-7 text-zinc-100 shadow-[0_0_28px_rgba(0,0,0,0.45)] md:text-lg">
-                <p className="whitespace-pre-wrap wrap-anywhere">{message.body}</p>
+              <div className="flex flex-col gap-2 md:flex-row">
+                <div className="flex-1 border border-[#ff3434] bg-[#121212]/95 px-5 py-4 text-base leading-7 text-zinc-100 shadow-[0_0_28px_rgba(0,0,0,0.45)] md:text-lg">
+                  <p className="whitespace-pre-wrap wrap-anywhere">{message.body}</p>
+                </div>
+                {showPayload && message.payload && (
+                  <div className="max-h-40 flex-1 overflow-y-auto border border-zinc-700 bg-black px-4 py-3 text-left font-mono text-xs text-zinc-400">
+                    <p className="text-zinc-500">Server sees:</p>
+                    <p className="wrap-anywhere">{message.payload}</p>
+                  </div>
+                )}
               </div>
               {message.mine && (
                 <div className="mt-2 flex items-center justify-end gap-3 font-mono text-[10px] text-zinc-500">

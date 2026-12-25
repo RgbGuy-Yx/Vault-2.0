@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { Redis, type RedisOptions, type Result } from "ioredis";
 import { log } from "./log.js";
 import type { ChatFrame, Session } from "./protocol.js";
@@ -8,12 +8,10 @@ import type { ChatFrame, Session } from "./protocol.js";
  *   exp            when the room closes (ms)
  *   seq            sequence number of the latest message
  *   members        how many participants have joined
- *   t:<tokenHash>  "<participantId>|<name>"
- *   u:<name>       marks a name as taken
+ *   t:<tokenHash>  participantId
  * Messages are never stored. They are only published to the room's channel.
  */
-const MAX_MEMBERS = 50;
-const NAME_PREFIXES = ["ghost", "ember", "nova", "drift", "atlas", "vector"];
+const PRIVATE_SEATS = 2;
 const CLOSED = "closed";
 
 const SCRIPTS = {
@@ -21,25 +19,19 @@ const SCRIPTS = {
     numberOfKeys: 1,
     lua: `
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], 'exp', ARGV[1], 'seq', 0, 'members', 1, 't:' .. ARGV[2], ARGV[3] .. '|' .. ARGV[4], 'u:' .. ARGV[4], 1)
+redis.call('HSET', KEYS[1], 'exp', ARGV[1], 'seq', 0, 'members', 1, 't:' .. ARGV[2], ARGV[3])
 redis.call('PEXPIREAT', KEYS[1], ARGV[1])
 return 1`,
   },
-  // Takes several candidate names and uses the first one that is free.
   vaultJoin: {
     numberOfKeys: 1,
     lua: `
 local room = redis.call('HMGET', KEYS[1], 'exp', 'members')
 if not room[1] then return {'gone'} end
 if tonumber(room[2]) >= tonumber(ARGV[3]) then return {'full'} end
-for i = 4, #ARGV do
-  if redis.call('HSETNX', KEYS[1], 'u:' .. ARGV[i], 1) == 1 then
-    redis.call('HINCRBY', KEYS[1], 'members', 1)
-    redis.call('HSET', KEYS[1], 't:' .. ARGV[1], ARGV[2] .. '|' .. ARGV[i])
-    return {'ok', room[1], ARGV[i]}
-  end
-end
-return {'full'}`,
+redis.call('HINCRBY', KEYS[1], 'members', 1)
+redis.call('HSET', KEYS[1], 't:' .. ARGV[1], ARGV[2])
+return {'ok', room[1]}`,
   },
   // Numbers and publishes in one step, so every container sees the same order.
   vaultSend: {
@@ -90,8 +82,6 @@ export type ChannelEvent =
 const roomKey = (roomId: string) => `room:${roomId}`;
 const channelOf = (roomId: string) => `events:${roomId}`;
 const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
-const randomName = () =>
-  `${NAME_PREFIXES[randomInt(NAME_PREFIXES.length)]}_${String(randomInt(10_000)).padStart(4, "0")}`;
 
 export class Store {
   private readonly commands: Redis;
@@ -157,12 +147,11 @@ export class Store {
       const roomId = randomBytes(6).toString("base64url");
       const token = randomBytes(32).toString("base64url");
       const participantId = randomUUID();
-      const name = randomName();
       const expiresAt = now + ttlMs;
       const created = await this.commands.vaultCreate(
-        roomKey(roomId), expiresAt, hashToken(token), participantId, name,
+        roomKey(roomId), expiresAt, hashToken(token), participantId,
       );
-      if (created === 1) return { roomId, participantId, token, name, expiresAt, now };
+      if (created === 1) return { roomId, participantId, token, name: "", expiresAt, now };
     }
     throw new Error("No free room ID");
   }
@@ -170,14 +159,13 @@ export class Store {
   async joinRoom(roomId: string): Promise<Session | "gone" | "full"> {
     const token = randomBytes(32).toString("base64url");
     const participantId = randomUUID();
-    const names = Array.from({ length: 5 }, randomName);
-    const [status, expiresAt, name] = await this.commands.vaultJoin(
-      roomKey(roomId), hashToken(token), participantId, MAX_MEMBERS, ...names,
+    const [status, expiresAt] = await this.commands.vaultJoin(
+      roomKey(roomId), hashToken(token), participantId, PRIVATE_SEATS,
     );
     const now = Date.now();
     if (status === "full") return "full";
-    if (status !== "ok" || !name || Number(expiresAt) <= now) return "gone";
-    return { roomId, participantId, token, name, expiresAt: Number(expiresAt), now };
+    if (status !== "ok" || Number(expiresAt) <= now) return "gone";
+    return { roomId, participantId, token, name: "", expiresAt: Number(expiresAt), now };
   }
 
   async authenticate(roomId: string, token: string): Promise<Access> {
@@ -186,10 +174,9 @@ export class Store {
     );
     if (!exp || Number(exp) <= Date.now()) return { status: "gone" };
     if (!member) return { status: "denied" };
-    const split = member.indexOf("|");
     return {
       status: "ok",
-      member: { participantId: member.slice(0, split), name: member.slice(split + 1) },
+      member: { participantId: member, name: "" },
       expiresAt: Number(exp),
       seq: Number(seq),
     };

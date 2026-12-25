@@ -5,9 +5,10 @@ const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /**
  * base64url of a 12-byte IV, the ciphertext and a 16-byte tag. The longest body
- * is 4,000 characters at 3 UTF-8 bytes each: 12,028 bytes, or 16,038 characters.
+ * is an 11-character name, a newline and 4,000 characters at 3 UTF-8 bytes each:
+ * 12,040 bytes, or 16,054 characters.
  */
-const BODY = /^[A-Za-z0-9_-]{39,16038}$/;
+const BODY = /^[A-Za-z0-9_-]{39,16054}$/;
 
 export const MAX_FRAME_BYTES = 17 * 1024;
 

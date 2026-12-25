@@ -108,16 +108,16 @@ test("malformed and oversized frames close only the sender's socket", async (t) 
     "not json", "null", "[]", "{}", '{"type":"auth"}',
     JSON.stringify({ type: "send", cid: "x", body: body("x") }),
     JSON.stringify({ type: "send", cid: randomUUID(), body: "has spaces and <html>" + "x".repeat(40) }),
-    JSON.stringify({ type: "send", cid: randomUUID(), body: "x".repeat(16_039) }),
+    JSON.stringify({ type: "send", cid: randomUUID(), body: "x".repeat(16_055) }),
     JSON.stringify({ type: "auth", roomId: a.roomId, token: a.token }),
   ];
   await Promise.all(bad.map(async (raw) => {
-    const peer = await enter(url, await join(url, a.roomId));
+    const peer = await enter(url, await create(url));
     peer.socket.send(raw);
     await until(() => peer.closeCode() === 1008, `close for ${raw.slice(0, 40)}`);
   }));
 
-  const big = await enter(url, await join(url, a.roomId));
+  const big = await enter(url, await create(url));
   big.socket.send("x".repeat(20_000));
   await until(() => big.closeCode() === 1009, "too big");
 
@@ -172,7 +172,7 @@ test("a Redis outage fails sends cleanly, and the server recovers", async (t) =>
   await until(() => again.of("ack").length === 1, "ack after recovery");
 });
 
-test("logs never contain messages, names, tokens or addresses", async (t) => {
+test("logs never contain messages, tokens or addresses", async (t) => {
   const lines: string[] = [];
   t.mock.method(console, "log", (line: string) => lines.push(line));
   const redisUrl = new URL(REDIS_URL);
@@ -187,7 +187,7 @@ test("logs never contain messages, names, tokens or addresses", async (t) => {
   await destroy(url, a.roomId, a.token);
 
   assert.ok(lines.length > 0, "the outage is logged");
-  for (const secret of [body("private"), a.name, a.token, a.roomId, a.participantId, "127.0.0.1"]) {
+  for (const secret of [body("private"), a.token, a.roomId, a.participantId, "127.0.0.1"]) {
     assert.ok(!lines.join("\n").includes(secret), `log contains ${secret}`);
   }
 });

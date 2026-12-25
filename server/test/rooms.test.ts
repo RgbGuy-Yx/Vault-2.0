@@ -25,7 +25,7 @@ test("join gives each participant their own identity and the same expiry", async
   const b = await join(url, a.roomId);
   assert.notEqual(a.participantId, b.participantId);
   assert.notEqual(a.token, b.token);
-  assert.notEqual(a.name, b.name);
+  assert.equal(a.name + b.name, "", "the server assigns no names in private rooms");
   assert.equal(a.expiresAt, b.expiresAt);
 });
 
@@ -39,8 +39,8 @@ test("join rejects unknown and malformed rooms, and full ones", async (t) => {
   const statuses = await Promise.all(
     Array.from({ length: 52 }, async () => (await post(url, `/api/rooms/${roomId}/join`)).status),
   );
-  assert.equal(statuses.filter((s) => s === 200).length, 49);
-  assert.equal(statuses.filter((s) => s === 409).length, 3);
+  assert.equal(statuses.filter((s) => s === 200).length, 1);
+  assert.equal(statuses.filter((s) => s === 409).length, 51);
 });
 
 test("destroy needs a participant's token, deletes everything and tells everyone", async (t) => {

@@ -4,8 +4,9 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { backoffDelay, ChatClient, type ChatMessage } from "../../lib/chat-client";
-import { generateKey } from "../../lib/crypto";
+import { exportKey, generateKey } from "../../lib/crypto";
 import { parseRoomLink } from "../../lib/room-link";
+import { randomName } from "../src/names.js";
 import type { Session } from "../src/protocol.js";
 import { create, destroy, newAddress, ORIGIN, REDIS_URL, relay, start, until, untilHealthy } from "./helpers.js";
 
@@ -18,8 +19,9 @@ globalThis.fetch = (input, init) => {
   return plainFetch(input, { ...init, headers });
 };
 
+// The browser names people in private rooms; see withName in lib/api.ts.
 function connect(t: TestContext, url: string, roomId: string, key: CryptoKey, saved: Session | null = null) {
-  const storage = { session: saved };
+  const storage = { session: saved && { ...saved, name: saved.name || randomName() } };
   const client = new ChatClient({
     apiUrl: url,
     wsUrl: url.replace("http", "ws"),
@@ -209,6 +211,58 @@ test("the room expires on time even while offline", async (t) => {
   link.cut();
   await until(() => a.phase() === "closed", "expiry");
   assert.equal(a.client.getState().closedReason, "expired");
+});
+
+test("a third person can't enter a private room, and a refresh keeps your seat", async (t) => {
+  const { url } = await start(t);
+  const key = await generateKey();
+  const session = await create(url);
+  const a = connect(t, url, session.roomId, key, session);
+  const b = connect(t, url, session.roomId, key);
+  await Promise.all([a.online(), b.online()]);
+
+  const third = connect(t, url, session.roomId, key);
+  await until(() => third.phase() === "closed", "third person refused");
+  assert.equal(third.client.getState().closedReason, "full");
+
+  const seat = b.storage.session!;
+  b.client.stop();
+  const refreshed = connect(t, url, session.roomId, key, seat);
+  await refreshed.online();
+  assert.equal(refreshed.client.getState().name, seat.name);
+  refreshed.client.send("still here");
+  await until(() => a.texts().includes("still here"), "message after refresh");
+});
+
+test("the server never receives private message text, names or the key", async (t) => {
+  const { url } = await start(t);
+  const received: string[] = [];
+  const send = t.mock.method(WebSocket.prototype, "send");
+  const fetchWithOrigin = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: string, init?: RequestInit) => {
+    received.push(input, JSON.stringify(init));
+    return fetchWithOrigin(input, init);
+  });
+
+  const key = await generateKey();
+  const { roomId } = await create(url);
+  const a = connect(t, url, roomId, key);
+  await a.online();
+  a.client.send("the secret text");
+  await until(() => sent(a.chats()), "ack");
+  const name = a.client.getState().name!;
+  assert.match(name, /^[a-z]+_\d{4}$/);
+
+  const everything = [...received, ...send.mock.calls.map((call) => String(call.arguments[0]))].join("\n");
+  assert.ok(everything.includes(a.chats()[0]!.payload!), "the toggle shows what was really sent");
+  for (const secret of ["the secret text", name, await exportKey(key)]) {
+    assert.ok(!everything.includes(secret));
+    // Unpadded base64 of the secret at each byte offset would mean encoding, not encryption.
+    for (const pad of ["", "x", "xx"]) {
+      const encoded = Buffer.from(pad + secret).toString("base64url").slice(4, -4);
+      assert.ok(!everything.includes(encoded));
+    }
+  }
 });
 
 test("a rejected token joins again instead of giving up", async (t) => {

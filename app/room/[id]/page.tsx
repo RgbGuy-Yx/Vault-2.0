@@ -86,6 +86,7 @@ export default function RoomPage() {
   const [confirmingDestroy, setConfirmingDestroy] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
   const [seenCount, setSeenCount] = useState(0);
+  const [showPayload, setShowPayload] = useState(false);
   const [didCopy, setDidCopy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -205,7 +206,16 @@ export default function RoomPage() {
                   {`Room_${roomId}`}
                 </span>
               </div>
-              <div className="flex items-center gap-2 px-4 pb-3 md:px-6 md:pb-0">
+              <div className="flex flex-wrap items-center gap-2 px-4 pb-3 md:px-6 md:pb-0">
+                <label className="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
+                  <input
+                    type="checkbox"
+                    checked={showPayload}
+                    onChange={(e) => setShowPayload(e.target.checked)}
+                    className="accent-[#ff3434]"
+                  />
+                  What the server sees
+                </label>
                 <span className="border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500">
                   {statusText}
                 </span>
@@ -290,7 +300,7 @@ export default function RoomPage() {
                           </div>
                         </div>
                       ) : (
-                        <MessageList messages={messages} canRetry={online} onRetry={handleRetry} />
+                        <MessageList messages={messages} canRetry={online} showPayload={showPayload} onRetry={handleRetry} />
                       )}
                     </div>
 
@@ -493,6 +503,13 @@ function FinalState({
       eyebrow: "Room destroyed",
       title: "This room was destroyed.",
       body: "The room was deleted for everyone.",
+      action: "Create New Room",
+      onAction: onCreateNewRoom,
+    },
+    full: {
+      eyebrow: "Room locked",
+      title: "This room is full.",
+      body: "Private rooms lock when the second person joins.",
       action: "Create New Room",
       onAction: onCreateNewRoom,
     },

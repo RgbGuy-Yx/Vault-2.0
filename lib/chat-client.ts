@@ -19,6 +19,8 @@ export type ChatMessage = {
   mine: boolean;
   status: "sending" | "sent" | "failed";
   error?: string;
+  /** The payload exactly as the server handles it. */
+  payload?: string;
 };
 
 export type ChatState = {
@@ -148,6 +150,8 @@ export class ChatClient {
       } catch (error) {
         if (error instanceof ApiFailure && (error.code === "gone" || error.code === "bad_request")) {
           this.finish("gone");
+        } else if (error instanceof ApiFailure && error.code === "room_full") {
+          this.finish("full");
         } else {
           this.scheduleRetry(error instanceof ApiFailure ? error.message : null);
         }
@@ -234,15 +238,16 @@ export class ChatClient {
     clearTimeout(this.expiryTimer);
     this.expiryTimer = setTimeout(() => this.finish("expired"), Math.max(0, expiresAt - Date.now()));
 
+    const name = this.session?.name ?? "";
     const messages = [...this.state.messages];
     if (this.lastSeq === null) {
-      messages.push(this.systemMessage(`You joined as ${frame.name}.`, frame.seq));
+      messages.push(this.systemMessage(`You joined as ${name}.`, frame.seq));
     } else if (frame.seq > this.lastSeq) {
       // Messages are never stored, so they can't be fetched later.
       messages.push(this.systemMessage("Reconnected. Messages sent while you were offline can't be recovered.", frame.seq));
     }
     this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
-    this.update({ phase: "online", name: frame.name, expiresAt, notice: null, messages: sorted(messages) });
+    this.update({ phase: "online", name, expiresAt, notice: null, messages: sorted(messages) });
   }
 
   private systemMessage(body: string, afterSeq: number): ChatMessage {
@@ -261,9 +266,13 @@ export class ChatClient {
     const key = `${frame.from}:${frame.cid}`;
     if (this.find(key)) return;
 
+    let name = "Unknown";
     let body: string;
     try {
-      body = await decrypt(this.options.key, frame.body);
+      const plain = await decrypt(this.options.key, frame.body);
+      const split = plain.indexOf("\n");
+      name = plain.slice(0, split);
+      body = plain.slice(split + 1);
     } catch {
       body = "[This message couldn't be decrypted]";
     }
@@ -271,7 +280,8 @@ export class ChatClient {
     const mine = frame.from === this.session?.participantId;
     this.update({
       messages: sorted([...this.state.messages, {
-        key, kind: "chat", order: frame.seq, sender: mine ? "You" : frame.name, body, at: frame.at, mine, status: "sent",
+        key, kind: "chat", order: frame.seq, sender: mine ? "You" : name, body, at: frame.at, mine, status: "sent",
+        payload: frame.body,
       }]),
     });
   }
@@ -284,10 +294,12 @@ export class ChatClient {
     }, ACK_TIMEOUT_MS));
 
     this.outbox = this.outbox.then(async () => {
-      const encrypted = await encrypt(this.options.key, body);
+      // Names never contain a newline, so the first one ends the name.
+      const payload = await encrypt(this.options.key, `${this.session?.name}\n${body}`);
+      this.patch(cid, { payload });
       // The connection may have dropped while encrypting.
       if (!this.ackTimers.has(cid) || !this.socket) return;
-      this.transmitFrame(this.socket, { type: "send", cid, body: encrypted });
+      this.transmitFrame(this.socket, { type: "send", cid, body: payload });
     }).catch(() => this.fail(cid, "This couldn't be encrypted."));
   }
 

@@ -1,5 +1,6 @@
 import type { ApiErrorCode, Session } from "@/server/src/protocol";
 import { API_URL } from "./config";
+import { randomName } from "../server/src/names";
 import { exportKey, generateKey } from "./crypto";
 import { roomPath } from "./room-link";
 import { saveSession } from "./session";
@@ -40,8 +41,11 @@ async function post(apiUrl: string, path: string, token?: string): Promise<Respo
   throw new ApiFailure(body?.error ?? "unavailable");
 }
 
+/** In private rooms the browser picks the name, and the server never sees it. */
+const withName = (session: Session): Session => ({ ...session, name: randomName() });
+
 export const joinRoom = async (apiUrl: string, roomId: string) =>
-  (await (await post(apiUrl, `/${roomId}/join`)).json()) as Session;
+  withName((await (await post(apiUrl, `/${roomId}/join`)).json()) as Session);
 
 export const destroyRoom = async (apiUrl: string, roomId: string, token: string) => {
   await post(apiUrl, `/${roomId}/destroy`, token);
@@ -52,7 +56,7 @@ export async function createRoom(): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error("Vault needs a secure (HTTPS) connection to encrypt messages.");
   // The key is made first: if that fails, no room is left behind.
   const key = await exportKey(await generateKey());
-  const session = (await (await post(API_URL, "")).json()) as Session;
+  const session = withName((await (await post(API_URL, "")).json()) as Session);
   saveSession(session);
   return roomPath(session.roomId, key);
 }
