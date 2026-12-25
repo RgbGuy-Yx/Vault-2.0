@@ -18,43 +18,41 @@ export const MessageList = memo(function MessageList({
   showPayload: boolean;
   onRetry: (key: string) => void;
 }) {
+  const lastMine = messages.findLast((message) => message.mine)?.key;
+
   return (
-    <div className="space-y-8" role="log">
-      {messages.map((message) =>
-        message.kind === "system" ? (
-          <p
-            key={message.key}
-            className="mx-auto w-fit border border-[#3b1111] bg-black/80 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] animate-fade-in"
-          >
-            {message.body}
-          </p>
-        ) : (
+    <div role="log">
+      {messages.map((message, index) => {
+        if (message.kind === "system") {
+          return <p key={message.key} className="py-4 text-center text-[13px] text-balance text-quiet">{message.body}</p>;
+        }
+        const { mine } = message;
+        const startsGroup = messages[index - 1]?.from !== message.from;
+        return (
           <div
             key={message.key}
             data-status={message.status}
-            className={`flex animate-slide-up ${message.mine ? "justify-end" : "justify-start"}`}
+            className={`flex motion-safe:animate-slide-up ${mine ? "justify-end" : "justify-start"} ${startsGroup ? "pt-5" : "pt-1"}`}
           >
-            <article className={`max-w-[82%] md:max-w-[72%] ${message.mine ? "text-right" : "text-left"}`}>
-              <div
-                className={`mb-2 flex items-center gap-3 font-mono text-[10px] uppercase tracking-[0.12em] text-zinc-500 ${message.mine ? "justify-end" : "justify-start"}`}
-              >
-                <span className="text-[#ff3434]">{message.sender}</span>
-                <time>{formatTime(message.at)}</time>
-              </div>
-              <div className="flex flex-col gap-2 md:flex-row">
-                <div className="flex-1 border border-[#ff3434] bg-[#121212]/95 px-5 py-4 text-base leading-7 text-zinc-100 shadow-[0_0_28px_rgba(0,0,0,0.45)] md:text-lg">
-                  <p className="whitespace-pre-wrap wrap-anywhere">{message.body}</p>
+            <article className={`flex max-w-[85%] min-w-0 flex-col sm:max-w-[75%] ${mine ? "items-end" : "items-start"}`}>
+              {startsGroup && (
+                <div className="mb-1.5 flex gap-2 text-[13px] text-quiet">
+                  <span className={mine ? "sr-only" : "font-semibold text-ink"}>{mine ? "You" : message.sender}</span>
+                  <time>{formatTime(message.at)}</time>
                 </div>
-                {showPayload && message.payload && (
-                  <div className="max-h-40 flex-1 overflow-y-auto border border-zinc-700 bg-black px-4 py-3 text-left font-mono text-xs text-zinc-400">
-                    <p className="text-zinc-500">Server sees:</p>
-                    <p className="wrap-anywhere">{message.payload}</p>
-                  </div>
-                )}
-              </div>
-              {message.mine && (
-                <div className="mt-2 flex items-center justify-end gap-3 font-mono text-[10px] text-zinc-500">
-                  <span className={message.status === "failed" ? "text-[#ff5248]" : ""}>
+              )}
+              <p className={`rounded-sm px-4 py-2.5 leading-6 whitespace-pre-wrap wrap-anywhere ${mine ? "bg-ink text-black" : "bg-raised"}`}>
+                {message.body}
+              </p>
+              {showPayload && message.payload && (
+                <div className="mt-1.5 mb-2 max-h-40 overflow-y-auto border-l-2 border-accent pl-3 text-[13px] text-quiet">
+                  <p>Server sees</p>
+                  <p className="font-mono leading-5 wrap-anywhere">{message.payload}</p>
+                </div>
+              )}
+              {mine && (message.status !== "sent" || message.key === lastMine) && (
+                <div className="mt-1 flex items-center gap-3 text-[13px] text-quiet">
+                  <span className={message.status === "failed" ? "text-accent" : ""}>
                     {STATUS_TEXT[message.status]}
                     {message.error && `. ${message.error}`}
                   </span>
@@ -62,17 +60,17 @@ export const MessageList = memo(function MessageList({
                     <button
                       onClick={() => onRetry(message.key)}
                       disabled={!canRetry}
-                      className="border border-[#ff3434] px-2 py-1 text-[#ff3434] disabled:opacity-40"
+                      className="h-11 font-semibold text-ink underline underline-offset-4 disabled:opacity-40"
                     >
-                      Retry
+                      Send again
                     </button>
                   )}
                 </div>
               )}
             </article>
           </div>
-        ),
-      )}
+        );
+      })}
     </div>
   );
 });

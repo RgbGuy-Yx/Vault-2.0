@@ -85,8 +85,8 @@ try {
 
   await alice.goto(APP);
   await alice.getByRole("button", { name: "Create Private Room" }).click();
-  await text(alice, "Connected");
-  await alice.getByRole("button", { name: "Copy link" }).last().click();
+  await text(alice, "Only you");
+  await alice.getByRole("button", { name: "Copy link" }).click();
   const link = await alice.evaluate(() => navigator.clipboard.readText());
   assert.equal(link, alice.url());
   assert.match(link, /\/room\/[\w-]{8}#[\w-]{43}$/);
@@ -99,7 +99,7 @@ try {
   await text(bob, "Missing room key");
   // Same tab, only the part after # changes.
   await bob.goto(link);
-  await text(bob, "Connected");
+  await text(bob, "2 people");
   console.log("ok - a link without its key is explained, and the full link then works");
 
   await say(alice, "Hello from Alice");
@@ -131,22 +131,22 @@ try {
   assert.equal(await alice.getByLabel("Message", { exact: true }).inputValue(), "Typed while offline");
   await shot(alice, "reconnecting");
   api = startApi();
-  await Promise.all([text(alice, "Connected"), text(bob, "Connected")]);
+  await Promise.all([text(alice, "2 people"), text(bob, "2 people")]);
   await alice.getByRole("button", { name: "Send" }).click();
   await text(bob, "Typed while offline");
   await text(bob, "Hello from Alice");
   console.log("ok - a server restart keeps the chat, the draft and the room");
 
   await bob.reload();
-  await text(bob, "Connected");
+  await text(bob, "2 people");
   await say(bob, "Back after refresh");
   await text(alice, "Back after refresh");
   const senders = await alice.locator("[data-status] article > div:first-child > span").allInnerTexts();
   assert.equal(new Set(senders.filter((name) => name.toUpperCase() !== "YOU")).size, 1);
   console.log("ok - refreshing returns as the same participant");
 
-  await bob.getByRole("button", { name: "Destroy_Session" }).last().click();
-  await bob.getByRole("button", { name: "Destroy Room" }).click();
+  await bob.getByRole("button", { name: "Destroy room" }).click();
+  await bob.getByRole("button", { name: "Destroy", exact: true }).click();
   await Promise.all([text(alice, "This room was destroyed."), text(bob, "This room was destroyed.")]);
   await shot(alice, "destroyed");
   await bob.goto(APP);

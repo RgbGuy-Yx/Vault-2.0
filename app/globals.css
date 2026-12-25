@@ -8,28 +8,21 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  --color-ground: #0c0b0b;
+  --color-raised: #26201f;
+  --color-ink: #f3efed;
+  --color-quiet: #b5aaa6;
+  --color-accent: #ff5248;
   --font-sans: var(--font-manrope), "Segoe UI", Arial, sans-serif;
   --font-display: var(--font-space-grotesk), "Segoe UI", Arial, sans-serif;
   --font-mono: var(--font-geist-mono), Consolas, monospace;
   
-  --animate-fade-in: fade-in 0.3s ease-out;
-  --animate-slide-up: slide-up 0.4s cubic-bezier(0.16, 1, 0.3, 1);
-  --animate-in: in 0.3s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-@keyframes fade-in {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  --animate-slide-up: slide-up 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes slide-up {
-  from { opacity: 0; transform: translateY(10px); }
+  from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes in {
-  from { opacity: 0; transform: translateY(8px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
 @media (prefers-color-scheme: dark) {

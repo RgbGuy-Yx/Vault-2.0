@@ -11,7 +11,8 @@ import { OPEN_ROOM, roomPath } from "@/lib/room-link";
 import type { CloseReason } from "@/server/src/protocol";
 
 const ROOM_LIFETIME_MS = 10 * 60 * 1000;
-const POPUP_MS = 5_000;
+const WARNING_MS = 5_000;
+const MAX_LENGTH = 4000;
 const NO_MESSAGES: ChatMessage[] = [];
 
 function formatClock(ms: number) {
@@ -23,7 +24,7 @@ function formatClock(ms: number) {
 }
 
 function warningFor(remainingMs: number) {
-  const startedWithin = (threshold: number) => remainingMs <= threshold && remainingMs > threshold - POPUP_MS;
+  const startedWithin = (threshold: number) => remainingMs <= threshold && remainingMs > threshold - WARNING_MS;
   if (startedWithin(2 * 60 * 1000)) return "This room closes in 2 minutes.";
   if (startedWithin(30 * 1000)) return "This room closes in 30 seconds.";
   return null;
@@ -80,48 +81,59 @@ export default function RoomPage() {
   const people = state?.people ?? [];
   const others = people.filter(({ id }) => id !== state?.me);
   const votesNeeded = Math.floor(people.length / 2) + 1;
-  const tally = (target: string) => `${state?.votes[target] ?? 0}/${votesNeeded}`;
-  const destroyLabel = open ? `Vote to destroy ${tally("room")}` : "Destroy_Session";
+  const votesFor = (target: string) => state?.votes[target] ?? 0;
   const online = phase === "online";
+  const waiting = online && others.length === 0;
+  const quiet = online && !allMessages.some(({ kind }) => kind === "chat");
+  const ended = keyMissing ? "nokey" : phase === "closed" ? state?.closedReason ?? "gone" : null;
   const remainingMs = useRemaining(state?.expiresAt ?? null);
   const timeKnown = state?.expiresAt != null;
-  const clock = timeKnown ? formatClock(remainingMs) : "--:--";
-  const warning = timeKnown ? warningFor(remainingMs) : null;
-  const statusText = keyMissing ? "Key required" : STATUS_TEXT[phase];
+  const timeLeft = timeKnown ? `${Math.min(100, (remainingMs / ROOM_LIFETIME_MS) * 100)}%` : "100%";
+  const urgent = timeKnown && remainingMs <= 2 * 60 * 1000;
+  const presence = online ? (waiting ? "Only you" : `${people.length} people`) : STATUS_TEXT[phase];
 
   const [draft, setDraft] = useState("");
-  const [confirmingDestroy, setConfirmingDestroy] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
   const [seenCount, setSeenCount] = useState(0);
   const [showPayload, setShowPayload] = useState(false);
-  const [didCopy, setDidCopy] = useState(false);
+  const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const destroyDialog = useRef<HTMLDialogElement | null>(null);
 
-  const dangerLevel = !timeKnown || remainingMs > 2 * 60 * 1000
-    ? "normal"
-    : remainingMs <= 30 * 1000 ? "critical" : "warning";
-  const progress = Math.min(100, (remainingMs / ROOM_LIFETIME_MS) * 100);
   const hasUnread = !stickToBottom && messages.length > seenCount;
+  const kickTarget = others.find(({ id }) => votesFor(id) > 0);
+  const notice =
+    state?.notice ??
+    (phase === "reconnecting" ? "Connection lost. Your messages are still here." : null) ??
+    (timeKnown ? warningFor(remainingMs) : null) ??
+    (votesFor("room") > 0 ? `${votesFor("room")} of ${votesNeeded} votes to destroy this room.` : null) ??
+    (kickTarget ? `${votesFor(kickTarget.id)} of ${votesNeeded} votes to kick ${kickTarget.name}.` : null);
 
   const copyLink = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(window.location.origin + roomPath(roomId, hash ?? ""));
-      setDidCopy(true);
-      window.setTimeout(() => setDidCopy(false), 1500);
+      setCopied("yes");
+      window.setTimeout(() => setCopied(null), 2000);
     } catch {
-      setDidCopy(false);
+      setCopied("failed");
     }
   }, [roomId, hash]);
 
   const scrollToBottom = useCallback(() => {
     const node = scrollRef.current;
-    node?.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+    node?.scrollTo({ top: node.scrollHeight });
   }, []);
 
+  // Follows new messages, and keeps the newest in view when a phone keyboard shrinks the page.
   useEffect(() => {
-    if (stickToBottom) scrollToBottom();
-  }, [messages.length, stickToBottom, scrollToBottom]);
+    const node = scrollRef.current;
+    if (!node || !stickToBottom) return;
+    const observer = new ResizeObserver(scrollToBottom);
+    observer.observe(node);
+    observer.observe(node.firstElementChild!);
+    return () => observer.disconnect();
+  }, [ended, stickToBottom, scrollToBottom]);
 
   const handleScroll = () => {
     const node = scrollRef.current;
@@ -142,7 +154,6 @@ export default function RoomPage() {
   const handleRetry = useCallback((messageKey: string) => client?.resend(messageKey), [client]);
 
   const handleDestroyRoom = () => {
-    setConfirmingDestroy(false);
     if (open) client?.vote("room");
     else void client?.destroy();
   };
@@ -156,365 +167,246 @@ export default function RoomPage() {
     }
   };
 
-  return (
-    <main className="h-[100dvh] w-full overflow-hidden bg-black text-white">
-      <div className="flex h-full flex-col">
-        <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#3b1111] bg-black px-4 md:px-6">
-          <div className="flex h-full items-center gap-8">
-            <p
-              className="font-display text-xl font-bold uppercase text-[#ff3434] drop-shadow-[0_0_12px_rgba(255,52,52,0.55)]"
-            >
-              Vault
-            </p>
-            <div className="hidden h-full items-center gap-7 font-mono text-xs uppercase tracking-[0.22em] text-zinc-600 md:flex">
-              <span className="flex h-full items-center border-b-2 border-[#ff3434] text-[#ff3434]">
-                Terminal
-              </span>
-            </div>
-          </div>
-          <div className="flex items-center gap-3 font-mono text-xs uppercase tracking-[0.18em] text-[#ff3434]">
-            <span className="hidden md:inline">{open ? "Open_Room" : "Private_Link"}</span>
+  const peopleList = (
+    <>
+      <p className="flex h-11 items-center justify-between gap-3 px-3">
+        <span className="truncate">{state?.name}</span>
+        <span className="text-quiet">You</span>
+      </p>
+      {others.map(({ id, name }) => (
+        <div key={id} className="flex min-h-11 items-center pl-3">
+          <span className={`min-w-0 flex-1 truncate ${muted.includes(id) ? "text-quiet line-through" : ""}`}>
+            {name || allMessages.find((m) => m.from === id)?.sender || "Your guest"}
+          </span>
+          {open && (
             <button
-              onClick={() => router.push("/")}
-              className="border border-[#3b1111] px-3 py-2 hover:border-[#ff3434]"
+              aria-label={`Mute ${name}`}
+              aria-pressed={muted.includes(id)}
+              onClick={() => setMuted(muted.includes(id) ? muted.filter((m) => m !== id) : [...muted, id])}
+              className="h-11 px-3 text-quiet hover:text-ink"
             >
-              Exit
+              {muted.includes(id) ? "Muted" : "Mute"}
             </button>
-          </div>
-        </header>
+          )}
+          {/* You can't vote on yourself, so two people can never reach a majority. */}
+          {open && people.length > 2 && (
+            <button
+              aria-label={`Vote to kick ${name}, ${votesFor(id)} of ${votesNeeded} votes`}
+              disabled={!online}
+              onClick={() => client?.vote(id)}
+              className="h-11 px-3 text-accent tabular-nums hover:text-white disabled:opacity-40"
+            >
+              Kick {votesFor(id)}/{votesNeeded}
+            </button>
+          )}
+        </div>
+      ))}
+      {open && others.length > 0 && (
+        <p className="px-3 pt-1 pb-2 text-[13px] text-quiet">
+          Muting only affects what you see.{people.length > 2 && ` Kicking takes ${votesNeeded} votes.`}
+        </p>
+      )}
+    </>
+  );
 
-        <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_300px]">
-          <aside className="hidden border-r border-[#3b1111] bg-[#050505] lg:flex lg:flex-col">
-            <div className="border-b border-[#3b1111] p-6">
-              <p
-                className="font-display text-xl font-bold uppercase text-[#ff3434]"
-              >
-                Anonymous
-              </p>
-              <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.18em] text-zinc-600">
-                No_Login_Session
-              </p>
+  return (
+    <main className="flex h-dvh flex-col overflow-hidden bg-ground text-ink scheme-dark">
+      <header className="flex h-16 shrink-0 items-center gap-3 border-b border-white/8 px-4 text-sm sm:gap-6 sm:px-6">
+        <p className="font-display text-lg font-bold text-accent">Vault</p>
+        {!ended && (
+          <>
+            <div className="relative flex items-center gap-1.5 whitespace-nowrap">
+              <p role="status" className={online ? "text-quiet" : "text-accent"}>{presence}</p>
+              {open && others.length > 0 && online && (
+                <>
+                  <svg aria-hidden viewBox="0 0 10 6" className="w-2.5 fill-none stroke-quiet stroke-[1.5] lg:hidden"><path d="m1 1 4 4 4-4" /></svg>
+                  <button popoverTarget="people" aria-label="Show people" className="absolute -inset-x-2 -inset-y-3 lg:hidden" />
+                </>
+              )}
             </div>
-            <div className="space-y-2 p-4 font-mono text-xs uppercase tracking-[0.14em] text-zinc-600">
-              <div className="border-l-4 border-[#ff3434] bg-[#2a0909] px-4 py-4 text-[#ff3434]">
-                Terminal
-              </div>
-            </div>
-            <div className="mt-auto p-4">
-              <div className="border border-[#3b1111] p-4 font-mono text-[10px] uppercase leading-5 tracking-[0.12em] text-zinc-600">
-                Room closes automatically. Destroying it removes it for everyone immediately.
-              </div>
-            </div>
-          </aside>
-
-          <section className="flex min-h-0 flex-col border-r border-[#3b1111] bg-[#030303]">
-            <div className="flex shrink-0 flex-col border-b border-[#3b1111] bg-[#090606] md:flex-row md:items-center md:justify-between">
-              <div className="flex min-w-0 items-center gap-4 px-4 py-3 font-mono text-xs uppercase tracking-[0.18em] md:px-6">
-                <span className="truncate text-zinc-600">
-                  {`Room_${roomId}`}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 px-4 pb-3 md:px-6 md:pb-0">
-                {open && <strong className="font-mono text-[10px] text-amber-300">Not end-to-end encrypted</strong>}
-                <label className={`${open ? "hidden" : "flex"} items-center gap-2 font-mono text-[10px] text-zinc-400`}>
-                  <input
-                    type="checkbox"
-                    checked={showPayload}
-                    onChange={(e) => setShowPayload(e.target.checked)}
-                    className="accent-[#ff3434]"
-                  />
-                  What the server sees
-                </label>
-                <span className="border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500">
-                  {statusText}
-                </span>
-                <button
-                  onClick={copyLink}
-                  disabled={!key}
-                  className="lg:hidden disabled:hidden border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] active:bg-[#ff3434] active:text-black"
-                >
-                  {didCopy ? "Copied" : "Copy link"}
-                </button>
-              </div>
-            </div>
-
-            <div className="grid shrink-0 gap-3 border-b border-[#3b1111] bg-black/40 p-4 md:hidden">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-zinc-600">
-                  Expires_In
-                </span>
-                <span className={`font-display text-3xl text-[#ff3434] ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`}>
-                  {clock}
-                </span>
-              </div>
-              <div className="h-1 bg-[#221010]">
-                <div className={`h-full ${dangerLevel === "warning" ? "bg-amber-300" : "bg-[#ff3434]"}`} style={{ width: `${progress}%` }} />
-              </div>
+            <div className="ml-auto flex items-center gap-3 sm:gap-6">
+              {timeKnown && (
+                <p className={`font-display text-lg tabular-nums lg:hidden ${urgent ? "text-accent" : ""}`}>
+                  <span className="sr-only">Time left </span>
+                  <span>{formatClock(remainingMs)}</span>
+                </p>
+              )}
+              <button onClick={() => router.push("/")} className="h-11 text-quiet hover:text-ink">Leave</button>
               <button
-                onClick={() => setConfirmingDestroy(true)}
-                disabled={!state?.name || phase === "closed"}
-                className="h-11 border border-[#ff3434] font-mono text-xs font-bold uppercase tracking-[0.18em] text-[#ff3434] disabled:cursor-not-allowed disabled:opacity-40"
+                onClick={() => destroyDialog.current?.showModal()}
+                disabled={!state?.name}
+                className="h-11 text-accent hover:text-white disabled:opacity-40 lg:hidden"
               >
-                {destroyLabel}
+                Destroy<span className="max-sm:sr-only"> room</span>
               </button>
             </div>
+          </>
+        )}
+      </header>
 
-            <div className="relative flex min-h-0 flex-1 flex-col">
-              <div className="pointer-events-none absolute inset-0 opacity-45 bg-[linear-gradient(rgba(255,52,52,0.08)_1px,transparent_1px),linear-gradient(90deg,rgba(255,52,52,0.08)_1px,transparent_1px)] bg-size-[24px_24px]" />
-              <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0%,rgba(0,0,0,0.9)_78%)]" />
-
-              <div className="relative z-10 flex min-h-0 flex-1 flex-col">
-                {keyMissing ? (
-                  <div className="flex flex-1 items-center justify-center p-6 text-center animate-in">
-                    <div className="max-w-md">
-                      <p className="text-[10px] uppercase tracking-[0.2em] text-[#ff5248]">Encryption key required</p>
-                      <h2 className="mt-3 font-display text-3xl uppercase">
-                        Missing room key
-                      </h2>
-                      <p className="mt-4 text-sm leading-6 text-zinc-400">
-                        This room is encrypted, and the link you opened has no valid key after the #. Ask for the complete link.
-                      </p>
-                      <button
-                        onClick={() => router.push("/")}
-                        className="mt-7 h-12 bg-[#ff5248] px-7 text-[11px] font-semibold uppercase tracking-[0.14em] text-black hover:bg-red-500 transition-colors"
-                      >
-                        Return Home
-                      </button>
-                    </div>
-                  </div>
-                ) : phase === "closed" ? (
-                  <FinalState
-                    reason={state?.closedReason ?? "gone"}
-                    error={createError}
-                    onCreateNewRoom={createNewRoom}
-                    onGoHome={() => router.push("/")}
-                  />
-                ) : (
-                  <>
-                    {people.length > 0 && (
-                      <section aria-label="People" className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-[#3b1111] bg-black px-4 py-2 font-mono text-xs text-zinc-400 md:px-6">
-                        <p role="status">
-                          {others.length === 0 ? "1 person. Waiting for someone to join..." : `${people.length} people`}
-                        </p>
-                        {open && others.map(({ id, name }) => (
-                          <div key={id} className="flex items-center gap-2">
-                            <span className="text-[#ff3434]">{name}</span>
-                            <button
-                              aria-label={`Mute ${name}`}
-                              aria-pressed={muted.includes(id)}
-                              onClick={() => setMuted(muted.includes(id) ? muted.filter((m) => m !== id) : [...muted, id])}
-                              className="border border-[#3b1111] px-2 py-1"
-                            >
-                              {muted.includes(id) ? "Muted" : "Mute"}
-                            </button>
-                            {/* You can't vote on yourself, so two people can never reach a majority. */}
-                            {people.length > 2 && (
-                              <button
-                                aria-label={`Vote to kick ${name}, ${tally(id)} votes`}
-                                disabled={!online}
-                                onClick={() => client?.vote(id)}
-                                className="border border-[#3b1111] px-2 py-1 disabled:opacity-40"
-                              >
-                                Kick {tally(id)}
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </section>
-                    )}
-                    <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-12 md:px-8">
-                      {messages.length === 0 ? (
-                        <div className="flex min-h-full items-center justify-center text-center animate-in">
-                          <div className="max-w-md border border-[#3b1111] bg-black/70 p-8">
-                            <p className="font-mono text-[10px] uppercase tracking-[0.28em] text-[#ff3434]">
-                              Awaiting_Input
-                            </p>
-                            <p
-                              className="mt-3 font-display text-3xl uppercase text-zinc-100"
-                            >
-                              No messages yet.
-                            </p>
-                            <p className="mt-4 text-sm leading-6 text-zinc-500">
-                              Use Copy link to invite someone. Messages disappear when the timer ends.
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <MessageList messages={messages} canRetry={online} showPayload={showPayload} onRetry={handleRetry} />
-                      )}
-                    </div>
-
-                    {hasUnread && (
-                      <button
-                        onClick={scrollToBottom}
-                        className="mx-auto mb-3 border border-[#ff3434] bg-[#ff3434] px-4 py-2 font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-black animate-bounce shadow-[0_0_15px_rgba(255,52,52,0.4)]"
-                      >
-                        New_Messages
-                      </button>
-                    )}
-
-                    {(state?.notice || phase === "reconnecting") && (
-                      <div role="status" className="border-t border-[#3b1111] bg-[#2a0909] px-4 py-2 font-mono text-xs text-[#ff5248]">
-                        {state?.notice ?? "Connection lost. Reconnecting. Your messages are still here."}
-                      </div>
-                    )}
-
-                    <form onSubmit={handleSendMessage} className="shrink-0 border-t border-[#3b1111] bg-black p-4 relative">
-                      <div className="flex items-end gap-2">
-                        <textarea
-                          value={draft}
-                          onChange={(e) => setDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
-                              e.preventDefault();
-                              e.currentTarget.form?.requestSubmit();
-                            }
-                          }}
-                          aria-label="Message"
-                          rows={1}
-                          maxLength={4000}
-                          placeholder={
-                            online ? "Type a message..." : "You can type now and send once connected..."
-                          }
-                          className="max-h-28 min-h-16 min-w-0 flex-1 resize-none border-l-4 border-[#ff3434] bg-[#0d0d0d] px-5 py-4 font-mono text-sm leading-6 text-zinc-100 placeholder:text-[#7a2323] focus:outline-none"
+      {ended ? (
+        <FinalState reason={ended} error={createError} onCreateNewRoom={createNewRoom} onGoHome={() => router.push("/")} />
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          <section aria-label="Chat" className="relative isolate flex min-w-0 flex-1 flex-col bg-[#171312]">
+            {/* The room drains as its time runs out. */}
+            <div
+              aria-hidden
+              className="absolute inset-x-0 bottom-0 -z-10 border-t border-accent/50 bg-linear-to-b from-[#4a1913] to-[#1f0f0c] transition-[height] duration-1000 ease-linear"
+              style={{ height: timeLeft }}
+            />
+            <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto">
+              <div className="mx-auto flex min-h-full max-w-4xl flex-col justify-end px-4 py-6 sm:px-8 lg:text-lg">
+                {quiet && !waiting && (
+                  <section className="my-auto py-8">
+                    <h1 className="font-display text-3xl font-medium text-balance sm:text-6xl sm:tracking-tight">
+                      {open ? "Say hello" : "You\u2019re both here"}
+                    </h1>
+                    <p className="mt-4 max-w-md leading-7 text-pretty text-quiet">
+                      {open
+                        ? "Everyone here is a stranger with a random name. Nothing you write is kept."
+                        : "The room is locked. Messages are encrypted in your browser before they\u2019re sent."}
+                    </p>
+                  </section>
+                )}
+                {waiting && (
+                  <section className="my-auto py-8">
+                    <h1 className="font-display text-3xl font-medium text-balance sm:text-6xl sm:tracking-tight">
+                      {open ? "Waiting for someone to join" : "Invite one person"}
+                    </h1>
+                    <p className="mt-3 max-w-md leading-7 text-pretty text-quiet">
+                      {open
+                        ? "Keep this page open. Up to four other people can join, and their names will appear here."
+                        : "Send them this link. The room locks as soon as they join, and everything disappears when the time runs out."}
+                    </p>
+                    {!open && (
+                      <div className="mt-8 flex max-w-xl gap-2 max-sm:flex-col">
+                        <input
+                          readOnly
+                          aria-label="Room link"
+                          value={window.location.origin + roomPath(roomId, hash ?? "")}
+                          onFocus={(e) => e.target.select()}
+                          className="h-12 min-w-0 flex-1 rounded-sm border border-white/15 bg-ground px-4 text-base text-ellipsis focus:border-white/40 focus:outline-none max-sm:flex-none"
                         />
-                        <button
-                          type="submit"
-                          disabled={!online || draft.trim().length === 0}
-                          className="h-16 bg-[#e92727] px-6 font-mono text-xs font-bold uppercase tracking-[0.22em] text-black shadow-[0_0_22px_rgba(233,39,39,0.28)] disabled:cursor-not-allowed disabled:opacity-40 hover:bg-[#ff3434] transition-colors"
-                        >
-                          Send
+                        <button onClick={copyLink} className="h-12 min-w-36 rounded-sm bg-accent px-6 font-semibold text-black hover:bg-white">
+                          {copied === "yes" ? "Link copied" : "Copy link"}
                         </button>
                       </div>
-                      <div className="mt-3 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-700">
-                        <span>No_Login // No_Permanent_History</span>
-                        <span>{draft.length}/4000</span>
-                      </div>
-                    </form>
-                  </>
+                    )}
+                    {copied === "failed" && (
+                      <p role="alert" className="mt-3 text-sm text-accent">Couldn&apos;t copy. Select the link and copy it yourself.</p>
+                    )}
+                  </section>
                 )}
+                {/* The opening text and the message box already give your name. */}
+                {(!quiet || messages.length > 1) && <MessageList messages={messages} canRetry={online} showPayload={showPayload} onRetry={handleRetry} />}
               </div>
             </div>
+
+            <div className="relative mx-auto w-full max-w-4xl shrink-0 px-4 pb-4 sm:px-8">
+              {hasUnread && (
+                <button
+                  onClick={scrollToBottom}
+                  className="absolute -top-12 left-1/2 h-10 -translate-x-1/2 rounded-sm bg-ink px-4 text-sm font-semibold text-black"
+                >
+                  New messages
+                </button>
+              )}
+              <p role="status" className="text-sm text-accent not-empty:pb-3">{notice}</p>
+              <form
+                onSubmit={handleSendMessage}
+                className="flex items-end gap-2 rounded-sm border border-white/15 bg-raised p-1.5 focus-within:border-white/40"
+              >
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      e.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  aria-label="Message"
+                  rows={1}
+                  maxLength={MAX_LENGTH}
+                  placeholder={online ? `Message as ${state?.name}` : "Type now, send once connected"}
+                  className="field-sizing-content max-h-36 min-h-11 min-w-0 flex-1 resize-none bg-transparent px-3 py-2.5 leading-6 placeholder:text-quiet focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!online || draft.trim().length === 0}
+                  className="h-11 rounded-sm bg-accent px-5 font-semibold text-black hover:bg-white disabled:bg-white/8 disabled:text-quiet"
+                >
+                  Send
+                </button>
+              </form>
+              <div className="mt-2 flex min-h-6 items-center justify-between gap-4 text-[13px] text-quiet">
+                {open ? (
+                  <strong className="font-medium text-amber-300">Not end-to-end encrypted</strong>
+                ) : (
+                  <label className="flex items-center gap-2 hover:text-ink">
+                    <input
+                      type="checkbox"
+                      checked={showPayload}
+                      onChange={(e) => setShowPayload(e.target.checked)}
+                      className="size-4 accent-accent"
+                    />
+                    What the server sees
+                  </label>
+                )}
+                {draft.length > MAX_LENGTH - 500 && <span className="tabular-nums">{MAX_LENGTH - draft.length} left</span>}
+              </div>
+            </div>
+
           </section>
 
-          <aside className="hidden overflow-y-auto bg-[#0b0b0b] lg:flex lg:flex-col">
-            <div className="space-y-7 p-6">
-              <section>
-                <p className="border-b border-[#3b1111] pb-3 font-mono text-xs uppercase tracking-[0.22em] text-[#ff3434]">
-                  Session_Metadata
-                </p>
-                <div className="mt-5 space-y-5">
-                  <div>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-700">
-                      Room_ID
-                    </p>
-                    <p
-                      className="mt-1 font-display text-xl text-zinc-100"
-                    >
-                      {roomId}
-                    </p>
-                    <button
-                      onClick={copyLink}
-                      disabled={!key}
-                      className="mt-3 inline-flex disabled:hidden h-10 items-center justify-center border border-[#3b1111] px-4 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#ff3434] transition-colors hover:border-[#ff3434] hover:bg-[#ff3434]/10 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {didCopy ? "Copied" : "Copy link"}
-                    </button>
-                  </div>
-                  <div>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-700">
-                      Session_Time_Remaining
-                    </p>
-                    <p
-                      className={`mt-1 font-display text-5xl text-[#ff3434] ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`}
-                    >
-                      {clock}
-                    </p>
-                    <div className="mt-4 h-1 bg-[#221010]">
-                      <div
-                        className={`h-full transition-all duration-300 ${dangerLevel === "warning" ? "bg-amber-300" : "bg-[#ff3434]"
-                          }`}
-                        style={{ width: `${progress}%` }}
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-zinc-700">
-                      Privacy_Level
-                    </p>
-                    <p className="mt-2 border border-[#3b1111] px-3 py-2 font-mono text-xs uppercase tracking-[0.14em] text-[#ff3434]">
-                      Anonymous // Ephemeral
-                    </p>
-                  </div>
-                </div>
-              </section>
-
-              <section>
-                <p className="border-b border-[#3b1111] pb-3 font-mono text-xs uppercase tracking-[0.22em] text-[#ff3434]">
-                  Active_Identity
-                </p>
-                <div className="mt-5 border border-[#3b1111] bg-[#170b0b] px-4 py-3 font-mono text-sm uppercase tracking-[0.12em] text-zinc-200">
-                  <span className={`mr-2 inline-block h-2 w-2 shadow-[0_0_10px_rgba(255,52,52,0.8)] ${online ? "bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]" : "bg-[#ff3434]"}`} />
-                  {state?.name ?? "..."}
-                </div>
-              </section>
-            </div>
-
-            <div className="mt-auto space-y-5 p-6">
-              <div className="border border-[#3b1111] p-4 font-mono text-[10px] uppercase leading-5 tracking-[0.12em] text-[#d76c6c]">
-                Warning: Destroying this room deletes the current session immediately.
-              </div>
-              <button
-                onClick={() => setConfirmingDestroy(true)}
-                disabled={!state?.name || phase === "closed"}
-                className="h-16 w-full border-2 border-[#ff3434] font-display text-lg font-bold uppercase tracking-[0.2em] text-[#ff3434] shadow-[0_0_28px_rgba(255,52,52,0.18)] hover:bg-[#ff3434] hover:text-black disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
-              >
-                {destroyLabel}
-              </button>
-            </div>
+          <aside aria-label="Room" className="hidden w-80 shrink-0 flex-col overflow-y-auto border-l border-white/8 p-6 lg:flex">
+            <p className={`font-display text-8xl leading-none font-medium tracking-tight tabular-nums ${urgent ? "text-accent" : ""}`}>
+              {timeKnown ? formatClock(remainingMs) : "--:--"}
+            </p>
+            <p className="mt-3 text-sm text-quiet">until this room is deleted</p>
+            <h2 className="mt-10 font-display text-xl font-medium">People</h2>
+            <div className="-mx-3 mt-2 text-sm">{peopleList}</div>
+            <button
+              onClick={() => destroyDialog.current?.showModal()}
+              disabled={!state?.name}
+              className="mt-auto h-12 shrink-0 rounded-sm border border-accent/60 font-semibold text-accent hover:bg-accent hover:text-black disabled:opacity-40"
+            >
+              Destroy room
+            </button>
           </aside>
-        </div>
-      </div>
 
-      {warning && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-md border border-[#ff3434] bg-[#090909] p-4 shadow-[0_0_20px_rgba(255,52,52,0.4)] animate-slide-up">
-          <div className="flex items-center gap-3">
-            <span className="flex h-2 w-2 shrink-0 animate-pulse bg-[#ff3434]"></span>
-            <p className="font-mono text-xs uppercase tracking-[0.14em] text-[#ff3434]">
-              {warning}
-            </p>
-          </div>
-        </div>
-      )}
+          {open && (
+            <div
+              id="people"
+              popover="auto"
+              role="group"
+              aria-label="People"
+              className="fixed inset-auto top-16 left-4 w-80 max-w-[calc(100vw-2rem)] rounded-sm border border-white/15 bg-raised p-2 text-sm text-ink shadow-2xl shadow-black sm:left-20 lg:hidden"
+            >
+              {peopleList}
+            </div>
+          )}
 
-      {confirmingDestroy && phase !== "closed" && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 animate-fade-in">
-          <div className="w-full max-w-md border border-[#ff3434] bg-[#090909] p-6 shadow-[0_0_50px_rgba(255,52,52,0.2)] animate-in">
-            <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#ff3434]">
-              Destructive_Command
-            </p>
-            <h2 className="mt-3 font-display text-3xl uppercase">
+          <dialog
+            ref={destroyDialog}
+            aria-labelledby="destroy-title"
+            className="m-auto w-[90%] max-w-md rounded-sm border border-white/15 bg-raised p-6 text-ink backdrop:bg-black/70"
+          >
+            <h2 id="destroy-title" className="font-display text-2xl font-medium">
               {open ? "Vote to destroy this room?" : "Destroy this room?"}
             </h2>
-            <p className="mt-4 text-sm leading-6 text-zinc-400">
+            <p className="mt-3 leading-7 text-quiet">
               {open && `It takes ${votesNeeded} of ${people.length} people to agree. `}
-              The room closes for everyone and its data is deleted. This cannot be undone.
+              The room closes for everyone and its data is deleted. This can&apos;t be undone.
             </p>
-            <div className="mt-6 flex justify-end gap-3">
-              <button
-                onClick={() => setConfirmingDestroy(false)}
-                className="h-11 border border-[#3b1111] px-5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-300 hover:border-zinc-200 transition-colors"
-              >
-                Keep Chat
+            <form method="dialog" className="mt-6 flex justify-end gap-2">
+              <button className="h-11 px-5 text-quiet hover:text-ink">Keep chatting</button>
+              <button onClick={handleDestroyRoom} className="h-11 rounded-sm bg-accent px-5 font-semibold text-black hover:bg-white">
+                {open ? "Vote" : "Destroy"}
               </button>
-              <button
-                onClick={handleDestroyRoom}
-                className="h-11 bg-[#ff3434] px-5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-black hover:bg-red-500 transition-colors"
-              >
-                {open ? "Vote" : "Destroy Room"}
-              </button>
-            </div>
-          </div>
+            </form>
+          </dialog>
         </div>
       )}
     </main>
@@ -527,65 +419,36 @@ function FinalState({
   onCreateNewRoom,
   onGoHome,
 }: {
-  reason: CloseReason;
+  reason: CloseReason | "nokey";
   error: string | null;
   onCreateNewRoom: () => void;
   onGoHome: () => void;
 }) {
-  const copy = {
-    expired: {
-      eyebrow: "Room expired",
-      title: "This room has expired.",
-      body: "The 10-minute timer ended, so the room was deleted.",
-      action: "Create New Room",
-      onAction: onCreateNewRoom,
-    },
-    destroyed: {
-      eyebrow: "Room destroyed",
-      title: "This room was destroyed.",
-      body: "The room was deleted for everyone.",
-      action: "Create New Room",
-      onAction: onCreateNewRoom,
-    },
-    full: {
-      eyebrow: "Room locked",
-      title: "This room is full.",
-      body: "Private rooms lock when the second person joins.",
-      action: "Create New Room",
-      onAction: onCreateNewRoom,
-    },
-    kicked: {
-      eyebrow: "Removed",
-      title: "You were voted out.",
-      body: "Most people in the room voted to remove you.",
-      action: "Return Home",
-      onAction: onGoHome,
-    },
-    gone: {
-      eyebrow: "Room not found",
-      title: "This room is gone.",
-      body: "It may have expired, been destroyed or never existed. Open rooms also give up your seat if you are away too long.",
-      action: "Return Home",
-      onAction: onGoHome,
-    },
+  const [title, body] = {
+    expired: ["This room has expired.", "The 10 minutes ran out, so the room was deleted."],
+    destroyed: ["This room was destroyed.", "It was deleted for everyone."],
+    full: ["This room is full.", "Private rooms lock when the second person joins."],
+    kicked: ["You were voted out.", "Most people in the room voted to remove you."],
+    gone: [
+      "This room is gone.",
+      "It may have expired, been destroyed or never existed. Open rooms also give up your seat if you are away too long.",
+    ],
+    nokey: ["Missing room key", "This link is incomplete. Ask for the full link, including everything after the #."],
   }[reason];
+  const canCreate = reason === "expired" || reason === "destroyed" || reason === "full";
 
   return (
-    <div className="flex flex-1 items-center justify-center p-6 text-center animate-in">
-      <div className="max-w-md">
-        <p className="text-[10px] uppercase tracking-[0.2em] text-[#ff5248]">{copy.eyebrow}</p>
-        <h2 className="mt-3 font-display text-4xl uppercase">
-          {copy.title}
-        </h2>
-        <p className="mt-4 text-sm leading-6 text-zinc-400">{copy.body}</p>
-        <button
-          onClick={copy.onAction}
-          className="mt-7 h-12 bg-[#ff5248] px-7 text-[11px] font-semibold uppercase tracking-[0.14em] text-black hover:bg-red-500 transition-colors"
-        >
-          {copy.action}
-        </button>
-        {error && <p role="alert" className="mt-4 text-sm text-rose-400">{error}</p>}
-      </div>
+    <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col items-start justify-center px-4 pb-16 sm:px-8">
+      <h1 className="font-display text-3xl font-medium text-balance sm:text-6xl sm:tracking-tight">{title}</h1>
+      <p className="mt-3 max-w-md leading-7 text-pretty text-quiet">{body}</p>
+      <button
+        onClick={canCreate ? onCreateNewRoom : onGoHome}
+        className="mt-6 h-12 rounded-sm bg-accent px-6 font-semibold text-black hover:bg-white"
+      >
+        {canCreate ? "Create a private room" : "Back to home"}
+      </button>
+      {canCreate && <button onClick={onGoHome} className="mt-2 h-11 text-sm text-quiet hover:text-ink">Back to home</button>}
+      {error && <p role="alert" className="mt-4 text-sm text-accent">{error}</p>}
     </div>
   );
 }
