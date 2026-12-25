@@ -52,11 +52,20 @@ function parseRedisUrl(raw: string): string {
   throw new Error("REDIS_URL must use rediss:// (TLS) unless Redis is on localhost");
 }
 
+/** Upstash's REST token is also its Redis password, so its REST settings are enough to connect. */
+function redisUrl(env: Env): string {
+  const rest = env.UPSTASH_REDIS_REST_URL?.trim();
+  if (env.REDIS_URL?.trim() || !rest) return parseRedisUrl(required(env, "REDIS_URL"));
+  if (!URL.canParse(rest)) throw new Error("UPSTASH_REDIS_REST_URL is not a valid URL");
+  const token = encodeURIComponent(required(env, "UPSTASH_REDIS_REST_TOKEN"));
+  return `rediss://default:${token}@${new URL(rest).hostname}:6379`;
+}
+
 export function loadConfig(env: Env): Config {
   return {
     host: env.API_HOST?.trim() || "0.0.0.0",
     port: integer(env, "API_PORT", 4000, 65535),
-    redisUrl: parseRedisUrl(required(env, "REDIS_URL")),
+    redisUrl: redisUrl(env),
     allowedOrigins: parseOrigins(required(env, "ALLOWED_ORIGINS")),
     trustProxyHops: integer(env, "TRUST_PROXY_HOPS", 0, 10),
     roomTtlMs: 10 * 60 * 1000,

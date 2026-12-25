@@ -47,6 +47,7 @@ npm run build && npm start
 | `NEXT_PUBLIC_WS_URL` | Web app, at build time | For example `wss://api.example.com` |
 | `ALLOWED_ORIGINS` | Server | Exact web app origins, separated by commas |
 | `REDIS_URL` | Server | Must be `rediss://` unless Redis is on localhost |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Server | Used together when `REDIS_URL` is not set |
 | `TRUST_PROXY_HOPS` | Server, optional | Reverse proxies in front of it. **Set to 1 behind Caddy**, or all visitors share one rate limit |
 | `API_PORT`, `API_HOST` | Server, optional | Default `4000` and `0.0.0.0` |
 
