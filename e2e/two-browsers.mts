@@ -106,8 +106,12 @@ try {
   await text(bob, "Hello from Alice");
   await say(bob, "Hello from Bob");
   await text(alice, "Hello from Bob");
-  assert.equal(await alice.locator('[data-status="sent"].justify-end').count(), 1);
-  assert.equal(await bob.locator('[data-status="sent"].justify-end').count(), 1);
+  for (const page of [alice, bob]) {
+    // The other person can see a message just before its sender gets the ack.
+    const own = page.locator('[data-status="sent"].justify-end');
+    await own.first().waitFor();
+    assert.equal(await own.count(), 1);
+  }
   assert.match(await alice.getByText(/^0?9:\d\d$/).last().innerText(), /9:\d\d/);
   const sendBox = await alice.getByRole("button", { name: "Send" }).boundingBox();
   assert.ok(sendBox && sendBox.y + sendBox.height <= 720, "the message box fits on a 720p screen");
