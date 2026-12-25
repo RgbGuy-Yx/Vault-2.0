@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { generateKey, exportKey } from "@/lib/crypto";
+import { createRoom, errorText } from "@/lib/api";
+import { parseRoomLink } from "@/lib/room-link";
 
 const fadeUp = {
   hidden: { opacity: 0, y: 20 },
@@ -44,7 +45,7 @@ const features = [
   },
   {
     title: "Destroy anytime",
-    description: "Use Destroy Now to instantly delete the room and its messages permanently.",
+    description: "Use Destroy Session to instantly delete the room and its messages permanently.",
   },
   {
     title: "Real-time private rooms",
@@ -66,7 +67,7 @@ const useCases = [
 
 export default function Home() {
   const router = useRouter();
-  const [roomId, setRoomId] = useState("");
+  const [link, setLink] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -74,41 +75,18 @@ export default function Home() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/room/create", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "Failed to create room");
-
-      const key = await generateKey();
-      const exported = await exportKey(key);
-      router.push(`/room/${data.roomId}#${exported}`);
+      router.push(await createRoom());
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Failed to create room";
-      setError(message);
+      setError(errorText(err));
       setLoading(false);
     }
   };
 
-  const handleJoinRoom = async (e: React.FormEvent) => {
+  const handleOpenLink = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!roomId) return;
-
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/room/join", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ roomId }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "This room no longer exists.");
-
-      router.push(`/room/${roomId}`);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "This room no longer exists.";
-      setError(message);
-      setLoading(false);
-    }
+    const path = parseRoomLink(link);
+    if (path) router.push(path);
+    else setError("Paste the complete room link, including everything after the #.");
   };
 
   return (
@@ -121,7 +99,7 @@ export default function Home() {
       >
         <div className="mx-auto flex h-14 w-full max-w-7xl items-center justify-between px-4">
           <div className="flex items-center gap-8">
-            <p className="font-[var(--font-space-grotesk)] text-sm text-[#ff5248]">Vault</p>
+            <p className="font-display text-sm text-[#ff5248]">Vault</p>
             <nav className="hidden items-center gap-6 text-[10px] uppercase tracking-[0.16em] text-zinc-500 md:flex">
               <a href="#how" className="hover:text-zinc-200">
                 How it works
@@ -161,7 +139,7 @@ export default function Home() {
           <motion.h1
             variants={fadeUp}
             transition={{ duration: 0.55, ease: "easeOut" }}
-            className="font-[var(--font-space-grotesk)] text-5xl font-bold uppercase leading-[0.95] md:text-8xl"
+            className="font-display text-5xl font-bold uppercase leading-[0.95] md:text-8xl"
           >
             <span className="block text-zinc-100">Private chats</span>
             <span className="block text-[#ff5248]">that disappear</span>
@@ -199,29 +177,30 @@ export default function Home() {
           <motion.form
             variants={fadeUp}
             transition={{ duration: 0.5, ease: "easeOut" }}
-            onSubmit={handleJoinRoom}
+            onSubmit={handleOpenLink}
             className="mt-10 flex w-full max-w-xl"
           >
             <input
               type="text"
-              value={roomId}
-              onChange={(e) => setRoomId(e.target.value.trim())}
-              maxLength={8}
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              aria-label="Room link"
               disabled={loading}
               autoComplete="off"
-              placeholder="Enter Room ID"
-              className="h-12 flex-1 border border-[#32363d] bg-[#0d1015] px-4 text-sm tracking-[0.08em] text-zinc-200 placeholder:text-zinc-500 focus:border-[#ff5248] focus:outline-none"
+              placeholder="Paste room link"
+              className="h-12 min-w-0 flex-1 border border-[#32363d] bg-[#0d1015] px-4 text-sm tracking-[0.08em] text-zinc-200 placeholder:text-zinc-500 focus:border-[#ff5248] focus:outline-none"
             />
             <button
               type="submit"
-              disabled={loading || roomId.length !== 8}
+              disabled={loading || !link.trim()}
               className="h-12 bg-[#ff5248] px-7 text-[11px] font-semibold uppercase tracking-[0.14em] text-black disabled:opacity-60"
             >
-              Join Room
+              Open Link
             </button>
           </motion.form>
           {error && (
             <motion.p
+              role="alert"
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
               className="mt-3 text-sm text-rose-400"
@@ -249,7 +228,7 @@ export default function Home() {
               className="border-r border-[#14171b] px-5 py-5 last:border-r-0"
             >
               <p className="text-[9px] uppercase tracking-[0.14em] text-[#ff5248]">{label}</p>
-              <p className="mt-2 font-[var(--font-space-grotesk)] text-xl">{value}</p>
+              <p className="mt-2 font-display text-xl">{value}</p>
             </motion.div>
           ))}
         </div>
@@ -267,10 +246,10 @@ export default function Home() {
               transition={{ duration: 0.45, delay: index * 0.05 }}
               className="border border-[#252a31] bg-[#12151b] p-6"
             >
-              <p className="font-[var(--font-space-grotesk)] text-4xl text-[#ff5248]">
+              <p className="font-display text-4xl text-[#ff5248]">
                 0{index + 1}
               </p>
-              <h3 className="mt-5 font-[var(--font-space-grotesk)] text-xl">{step.title}</h3>
+              <h3 className="mt-5 font-display text-xl">{step.title}</h3>
               <p className="mt-3 text-sm leading-6 text-zinc-400">{step.description}</p>
             </motion.article>
           ))}
@@ -290,7 +269,7 @@ export default function Home() {
                 transition={{ duration: 0.45, delay: index * 0.04 }}
                 className="border border-[#252a31] bg-[#12151b] p-6"
               >
-                <h3 className="font-[var(--font-space-grotesk)] text-xl">{feature.title}</h3>
+                <h3 className="font-display text-xl">{feature.title}</h3>
                 <p className="mt-3 text-sm leading-6 text-zinc-400">{feature.description}</p>
                 <div className="mt-6 h-1 w-full bg-gradient-to-r from-[#ff5248] to-transparent" />
               </motion.article>
@@ -310,12 +289,12 @@ export default function Home() {
           <p className="text-[10px] uppercase tracking-[0.2em] text-[#ff5248]">
             Why not WhatsApp or Discord?
           </p>
-          <h2 className="mt-4 font-[var(--font-space-grotesk)] text-3xl uppercase md:text-5xl">
+          <h2 className="mt-4 font-display text-3xl uppercase md:text-5xl">
             Use it when the chat should not become a record.
           </h2>
           <p className="mt-5 max-w-2xl text-sm leading-6 text-zinc-400 md:text-base">
             Most chat apps are built around accounts, histories, groups, and searchable archives.
-            AnonChat is built for the opposite: a quick private room, a shared link, and a clean
+            Vault is built for the opposite: a quick private room, a shared link, and a clean
             ending.
           </p>
         </motion.article>
@@ -353,17 +332,17 @@ export default function Home() {
           </div>
           <div className="grid gap-8 px-5 py-7 md:grid-cols-[0.8fr_1.2fr] md:px-8">
             <div>
-              <p className="font-[var(--font-space-grotesk)] text-3xl uppercase">
+              <p className="font-display text-3xl uppercase">
                 No tracking. No stored history. Full control.
               </p>
             </div>
             <div className="space-y-4 text-sm leading-6 text-zinc-400">
               <p>
-                AnonChat is for temporary conversations. There are no logins to connect, no
+                Vault is for temporary conversations. There are no logins to connect, no
                 profiles to maintain, and no long-term message history to browse later.
               </p>
               <p>
-                When the 10-minute timer ends, the room disappears. When you press Destroy Now, the
+                When the 10-minute timer ends, the room disappears. When you press Destroy Session, the
                 room and its messages are deleted immediately.
               </p>
             </div>
@@ -379,7 +358,7 @@ export default function Home() {
           transition={{ duration: 0.45 }}
           className="mx-auto max-w-3xl"
         >
-          <h2 className="font-[var(--font-space-grotesk)] text-4xl font-bold uppercase leading-tight md:text-6xl">
+          <h2 className="font-display text-4xl font-bold uppercase leading-tight md:text-6xl">
             Say what you need. Then erase the room.
           </h2>
           <p className="mt-5 text-sm leading-6 text-zinc-400 md:text-base">
@@ -415,7 +394,7 @@ function SectionHeading({ eyebrow, title }: { eyebrow: string; title: string }) 
         whileInView={{ opacity: 1, y: 0 }}
         viewport={{ once: true, amount: 0.7 }}
         transition={{ duration: 0.45 }}
-        className="mt-2 font-[var(--font-space-grotesk)] text-3xl uppercase md:text-4xl"
+        className="mt-2 font-display text-3xl uppercase md:text-4xl"
       >
         {title}
       </motion.h2>

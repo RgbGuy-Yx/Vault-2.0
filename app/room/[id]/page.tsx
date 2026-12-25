@@ -1,11 +1,18 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { useChat, type RoomState } from "@/hooks/useChat";
-import { GifPicker } from "@/components/GifPicker";
-import Image from "next/image";
+import { MessageList } from "@/components/MessageList";
+import { useChat, useRemaining } from "@/hooks/useChat";
+import { createRoom, errorText } from "@/lib/api";
+import type { ChatMessage, ChatState } from "@/lib/chat-client";
 import { importKey } from "@/lib/crypto";
+import { roomPath } from "@/lib/room-link";
+import type { CloseReason } from "@/server/src/protocol";
+
+const ROOM_LIFETIME_MS = 10 * 60 * 1000;
+const POPUP_MS = 5_000;
+const NO_MESSAGES: ChatMessage[] = [];
 
 function formatClock(ms: number) {
   const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
@@ -15,177 +22,128 @@ function formatClock(ms: number) {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-function formatTime(timestamp: number) {
-  return new Date(timestamp).toLocaleTimeString("en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+function warningFor(remainingMs: number) {
+  const startedWithin = (threshold: number) => remainingMs <= threshold && remainingMs > threshold - POPUP_MS;
+  if (startedWithin(2 * 60 * 1000)) return "This room closes in 2 minutes.";
+  if (startedWithin(30 * 1000)) return "This room closes in 30 seconds.";
+  return null;
+}
+
+const STATUS_TEXT: Record<ChatState["phase"], string> = {
+  connecting: "Connecting...",
+  online: "Connected",
+  reconnecting: "Reconnecting...",
+  closed: "Room closed",
+};
+
+/** The room key, from the part of the URL the browser never sends to a server. */
+function useRoomKey() {
+  const hash = useSyncExternalStore(
+    (onChange) => {
+      window.addEventListener("hashchange", onChange);
+      return () => window.removeEventListener("hashchange", onChange);
+    },
+    () => window.location.hash.slice(1),
+    () => null,
+  );
+  const [imported, setImported] = useState<{ hash: string; key: CryptoKey | null } | null>(null);
+
+  useEffect(() => {
+    if (hash === null) return;
+    let current = true;
+    const finish = (key: CryptoKey | null) => {
+      if (current) setImported({ hash, key });
+    };
+    importKey(hash).then(finish, () => finish(null));
+    return () => {
+      current = false;
+    };
+  }, [hash]);
+
+  const ready = imported !== null && imported.hash === hash;
+  return { hash, key: ready ? imported.key : null, missing: ready && imported.key === null };
 }
 
 export default function RoomPage() {
   const params = useParams();
   const router = useRouter();
   const roomId = String(params.id ?? "");
-  const [encryptionKey, setEncryptionKey] = useState<CryptoKey | null>(null);
-  const [keyStatus, setKeyStatus] = useState<"loading" | "ok" | "missing">("loading");
+  const { hash, key, missing: keyMissing } = useRoomKey();
 
-  useEffect(() => {
-    const hash = window.location.hash.slice(1);
-    if (!hash) {
-      setKeyStatus("missing");
-      return;
-    }
-    importKey(hash)
-      .then((key) => {
-        setEncryptionKey(key);
-        setKeyStatus("ok");
-      })
-      .catch(() => {
-        setKeyStatus("missing");
-      });
-  }, []);
-
-  const {
-    messages,
-    roomState,
-    connectionState,
-    statusText,
-    guestName,
-    remainingMs,
-    sendMessage: sendChatMessage,
-    sendGif: sendChatGif,
-    destroyRoom: destroyChatRoom,
-  } = useChat(roomId, encryptionKey);
+  const chat = useChat(roomId, key);
+  const client = chat?.client;
+  const state = chat?.state;
+  const phase = state?.phase ?? "connecting";
+  const messages = state?.messages ?? NO_MESSAGES;
+  const online = phase === "online";
+  const remainingMs = useRemaining(state?.expiresAt ?? null);
+  const timeKnown = state?.expiresAt != null;
+  const clock = timeKnown ? formatClock(remainingMs) : "--:--";
+  const warning = timeKnown ? warningFor(remainingMs) : null;
+  const statusText = keyMissing ? "Key required" : STATUS_TEXT[phase];
 
   const [draft, setDraft] = useState("");
-  const [showGifPicker, setShowGifPicker] = useState(false);
-  const [showDestroyConfirm, setShowDestroyConfirm] = useState(false);
+  const [confirmingDestroy, setConfirmingDestroy] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
-  const [hasUnread, setHasUnread] = useState(false);
-  const [didCopyCode, setDidCopyCode] = useState(false);
-  const [showWarningPopup, setShowWarningPopup] = useState<string | null>(null);
-
+  const [seenCount, setSeenCount] = useState(0);
+  const [didCopy, setDidCopy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const warned2MinRef = useRef(false);
-  const warned30SecRef = useRef(false);
 
-  const dangerLevel =
-    remainingMs <= 30 * 1000 ? "critical" : remainingMs <= 2 * 60 * 1000 ? "warning" : "normal";
-  const progress = Math.max(0, Math.min(100, (remainingMs / (10 * 60 * 1000)) * 100));
-  const inputDisabled = roomState !== "active" || connectionState !== "CONNECTED";
+  const dangerLevel = !timeKnown || remainingMs > 2 * 60 * 1000
+    ? "normal"
+    : remainingMs <= 30 * 1000 ? "critical" : "warning";
+  const progress = Math.min(100, (remainingMs / ROOM_LIFETIME_MS) * 100);
+  const hasUnread = !stickToBottom && messages.length > seenCount;
+
+  const copyLink = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.origin + roomPath(roomId, hash ?? ""));
+      setDidCopy(true);
+      window.setTimeout(() => setDidCopy(false), 1500);
+    } catch {
+      setDidCopy(false);
+    }
+  }, [roomId, hash]);
 
   const scrollToBottom = useCallback(() => {
-    setTimeout(() => {
-      const node = scrollRef.current;
-      if (!node) return;
-
-      node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
-      setHasUnread(false);
-      setStickToBottom(true);
-    }, 100);
+    const node = scrollRef.current;
+    node?.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
   }, []);
 
-  const copyRoomCode = useCallback(async () => {
-    const currentRoomCode = roomId;
-
-    if (!currentRoomCode) {
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(currentRoomCode);
-      setDidCopyCode(true);
-      window.setTimeout(() => setDidCopyCode(false), 1500);
-    } catch {
-      setDidCopyCode(false);
-    }
-  }, [roomId]);
-
   useEffect(() => {
-    stickToBottomRef.current = stickToBottom;
-  }, [stickToBottom]);
-
-  const prevMessagesLengthRef = useRef(messages.length);
-  useEffect(() => {
-    if (messages.length > prevMessagesLengthRef.current) {
-      if (stickToBottomRef.current) {
-        scrollToBottom();
-      } else {
-        setHasUnread(true);
-      }
-    }
-    prevMessagesLengthRef.current = messages.length;
-  }, [messages.length, scrollToBottom]);
-
-  useEffect(() => {
-    if (roomState !== "active") {
-      setShowDestroyConfirm(false);
-      return;
-    }
-
-    if (remainingMs <= 2 * 60 * 1000 && remainingMs > 30 * 1000 && !warned2MinRef.current) {
-      warned2MinRef.current = true;
-      setShowWarningPopup("WARNING: Session terminates in 2 minutes.");
-      setTimeout(() => setShowWarningPopup(null), 5000);
-    } else if (remainingMs <= 30 * 1000 && remainingMs > 0 && !warned30SecRef.current) {
-      warned30SecRef.current = true;
-      setShowWarningPopup("CRITICAL: Session terminates in 30 seconds.");
-      setTimeout(() => setShowWarningPopup(null), 5000);
-    }
-  }, [remainingMs, roomState]);
+    if (stickToBottom) scrollToBottom();
+  }, [messages.length, stickToBottom, scrollToBottom]);
 
   const handleScroll = () => {
     const node = scrollRef.current;
     if (!node) return;
-
-    const distanceFromBottom = node.scrollHeight - node.scrollTop - node.clientHeight;
-    const isNearBottom = distanceFromBottom < 80;
-    setStickToBottom(isNearBottom);
-
-    if (isNearBottom) {
-      setHasUnread(false);
-    }
+    const nearBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
+    setStickToBottom(nearBottom);
+    setSeenCount(messages.length);
   };
 
   const handleSendMessage = (e: FormEvent) => {
     e.preventDefault();
-    const text = draft.trim();
-    if (!text || inputDisabled) {
-      return;
-    }
-
-    if (sendChatMessage(text)) {
+    if (client?.send(draft)) {
       setDraft("");
-    }
-    setStickToBottom(true);
-  };
-
-  const handleDestroyRoom = async () => {
-    setShowDestroyConfirm(false);
-    await destroyChatRoom();
-  };
-
-  const handleGifSelect = (gifUrl: string) => {
-    if (inputDisabled) return;
-    
-    if (sendChatGif(gifUrl)) {
-      setShowGifPicker(false);
       setStickToBottom(true);
     }
   };
 
+  const handleRetry = useCallback((messageKey: string) => client?.resend(messageKey), [client]);
+
+  const handleDestroyRoom = () => {
+    setConfirmingDestroy(false);
+    void client?.destroy();
+  };
+
   const createNewRoom = async () => {
+    setCreateError(null);
     try {
-      const res = await fetch("/api/room/create", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error("Failed to create room");
-      const { generateKey: genKey, exportKey: expKey } = await import("@/lib/crypto");
-      const key = await genKey();
-      const exported = await expKey(key);
-      router.push(`/room/${data.roomId}#${exported}`);
-    } catch {
-      router.push("/");
+      router.push(await createRoom());
+    } catch (error) {
+      setCreateError(errorText(error));
     }
   };
 
@@ -195,10 +153,9 @@ export default function RoomPage() {
         <header className="flex h-16 shrink-0 items-center justify-between border-b border-[#3b1111] bg-black px-4 md:px-6">
           <div className="flex h-full items-center gap-8">
             <p
-              className="text-xl font-bold uppercase text-[#ff3434] drop-shadow-[0_0_12px_rgba(255,52,52,0.55)]"
-              style={{ fontFamily: "var(--font-space-grotesk)" }}
+              className="font-display text-xl font-bold uppercase text-[#ff3434] drop-shadow-[0_0_12px_rgba(255,52,52,0.55)]"
             >
-              Signal_Terminal
+              Vault
             </p>
             <div className="hidden h-full items-center gap-7 font-mono text-xs uppercase tracking-[0.22em] text-zinc-600 md:flex">
               <span className="flex h-full items-center border-b-2 border-[#ff3434] text-[#ff3434]">
@@ -217,12 +174,11 @@ export default function RoomPage() {
           </div>
         </header>
 
-        <div className="grid min-h-0 flex-1 lg:grid-cols-[220px_minmax(0,1fr)_300px]">
+        <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)_300px]">
           <aside className="hidden border-r border-[#3b1111] bg-[#050505] lg:flex lg:flex-col">
             <div className="border-b border-[#3b1111] p-6">
               <p
-                className="text-xl font-bold uppercase text-[#ff3434]"
-                style={{ fontFamily: "var(--font-space-grotesk)" }}
+                className="font-display text-xl font-bold uppercase text-[#ff3434]"
               >
                 Anonymous
               </p>
@@ -237,7 +193,7 @@ export default function RoomPage() {
             </div>
             <div className="mt-auto p-4">
               <div className="border border-[#3b1111] p-4 font-mono text-[10px] uppercase leading-5 tracking-[0.12em] text-zinc-600">
-                Room closes automatically. Destroy command removes the session immediately.
+                Room closes automatically. Destroying it removes it for everyone immediately.
               </div>
             </div>
           </aside>
@@ -245,10 +201,8 @@ export default function RoomPage() {
           <section className="flex min-h-0 flex-col border-r border-[#3b1111] bg-[#030303]">
             <div className="flex shrink-0 flex-col border-b border-[#3b1111] bg-[#090606] md:flex-row md:items-center md:justify-between">
               <div className="flex min-w-0 items-center gap-4 px-4 py-3 font-mono text-xs uppercase tracking-[0.18em] md:px-6">
-                <span className="text-[#ff3434]">Secure_Pipe_001</span>
-                <span className="hidden text-emerald-500 md:inline">Latency: 12ms</span>
                 <span className="truncate text-zinc-600">
-                  {`Room_${roomId.toUpperCase()}`}
+                  {`Room_${roomId}`}
                 </span>
               </div>
               <div className="flex items-center gap-2 px-4 pb-3 md:px-6 md:pb-0">
@@ -256,10 +210,11 @@ export default function RoomPage() {
                   {statusText}
                 </span>
                 <button
-                  onClick={copyRoomCode}
-                  className="lg:hidden border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] active:bg-[#ff3434] active:text-black"
+                  onClick={copyLink}
+                  disabled={!key}
+                  className="lg:hidden disabled:opacity-40 border border-[#3b1111] px-2 py-1 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] active:bg-[#ff3434] active:text-black"
                 >
-                  {didCopyCode ? "Copied" : "Copy ID"}
+                  {didCopy ? "Copied" : "Copy link"}
                 </button>
               </div>
             </div>
@@ -269,16 +224,16 @@ export default function RoomPage() {
                 <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-zinc-600">
                   Expires_In
                 </span>
-                <span className={`text-3xl text-[#ff3434] ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`} style={{ fontFamily: "var(--font-space-grotesk)" }}>
-                  {formatClock(remainingMs)}
+                <span className={`font-display text-3xl text-[#ff3434] ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`}>
+                  {clock}
                 </span>
               </div>
               <div className="h-1 bg-[#221010]">
                 <div className={`h-full ${dangerLevel === "warning" ? "bg-amber-300" : "bg-[#ff3434]"}`} style={{ width: `${progress}%` }} />
               </div>
               <button
-                onClick={() => setShowDestroyConfirm(true)}
-                disabled={roomState !== "active" || connectionState !== "CONNECTED"}
+                onClick={() => setConfirmingDestroy(true)}
+                disabled={!state?.name || phase === "closed"}
                 className="h-11 border border-[#ff3434] font-mono text-xs font-bold uppercase tracking-[0.18em] text-[#ff3434] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Destroy_Session
@@ -288,20 +243,17 @@ export default function RoomPage() {
             <div className="relative flex min-h-0 flex-1 flex-col">
               <div className="pointer-events-none absolute inset-0 opacity-45 bg-[linear-gradient(rgba(255,52,52,0.08)_1px,transparent_1px),linear-gradient(90deg,rgba(255,52,52,0.08)_1px,transparent_1px)] bg-size-[24px_24px]" />
               <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0%,rgba(0,0,0,0.9)_78%)]" />
-              <div className="pointer-events-none absolute inset-x-0 top-16 text-center font-mono text-[10px] uppercase tracking-[0.45em] text-zinc-700">
-                Secure_Handshake_Complete
-              </div>
 
               <div className="relative z-10 flex min-h-0 flex-1 flex-col">
-                {keyStatus === "missing" ? (
+                {keyMissing ? (
                   <div className="flex flex-1 items-center justify-center p-6 text-center animate-in">
                     <div className="max-w-md">
                       <p className="text-[10px] uppercase tracking-[0.2em] text-[#ff5248]">Encryption key required</p>
-                      <h2 className="mt-3 text-3xl uppercase" style={{ fontFamily: "var(--font-space-grotesk)" }}>
+                      <h2 className="mt-3 font-display text-3xl uppercase">
                         Missing room key
                       </h2>
                       <p className="mt-4 text-sm leading-6 text-zinc-400">
-                        You need the full room link (with the #key fragment) to join this encrypted room. Ask the room creator for the complete link.
+                        This room is encrypted, and the link you opened has no valid key after the #. Ask for the complete link.
                       </p>
                       <button
                         onClick={() => router.push("/")}
@@ -311,8 +263,13 @@ export default function RoomPage() {
                       </button>
                     </div>
                   </div>
-                ) : roomState === "expired" || roomState === "destroyed" || roomState === "invalid" ? (
-                  <FinalState state={roomState} onCreateNewRoom={createNewRoom} onGoHome={() => router.push("/")} />
+                ) : phase === "closed" ? (
+                  <FinalState
+                    reason={state?.closedReason ?? "gone"}
+                    error={createError}
+                    onCreateNewRoom={createNewRoom}
+                    onGoHome={() => router.push("/")}
+                  />
                 ) : (
                   <>
                     <div ref={scrollRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-12 md:px-8">
@@ -323,73 +280,17 @@ export default function RoomPage() {
                               Awaiting_Input
                             </p>
                             <p
-                              className="mt-3 text-3xl uppercase text-zinc-100"
-                              style={{ fontFamily: "var(--font-space-grotesk)" }}
+                              className="mt-3 font-display text-3xl uppercase text-zinc-100"
                             >
                               No messages yet.
                             </p>
                             <p className="mt-4 text-sm leading-6 text-zinc-500">
-                              Share the room link to start a private conversation. Messages disappear when
-                              the timer ends.
+                              Use Copy link to invite someone. Messages disappear when the timer ends.
                             </p>
                           </div>
                         </div>
                       ) : (
-                        <div className="space-y-8">
-                          {messages.map((message) =>
-                            message.system ? (
-                              <p
-                                key={message.id}
-                                className="mx-auto w-fit border border-[#3b1111] bg-black/80 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-[#ff3434] animate-fade-in"
-                              >
-                                {message.body}
-                              </p>
-                            ) : (
-                              <div key={message.id} className={`animate-slide-up ${message.mine ? "flex justify-end" : "flex justify-start"}`}>
-                                <article
-                                  className={`max-w-[82%] md:max-w-[72%] ${message.mine ? "text-right" : "text-left"
-                                    }`}
-                                >
-                                  <div
-                                    className={`mb-2 flex items-center gap-3 font-mono text-[10px] uppercase tracking-[0.12em] text-zinc-600 ${message.mine ? "justify-end" : "justify-start"
-                                      }`}
-                                  >
-                                    <span className="text-[#ff3434]">{message.sender}</span>
-                                    <time>{formatTime(message.at)}</time>
-                                  </div>
-                                  <div
-                                    className={`border bg-[#121212]/95 px-5 py-4 text-base leading-7 shadow-[0_0_28px_rgba(0,0,0,0.45)] md:text-lg ${message.mine
-                                      ? "border-[#ff3434] text-zinc-100"
-                                      : "border-[#ff3434] text-zinc-100"
-                                      }`}
-                                  >
-                                    {message.type === "GIF" ? (
-                                      <div className="relative aspect-video w-full max-w-[300px] overflow-hidden">
-                                        <Image
-                                          src={message.body}
-                                          alt="GIF Message"
-                                          fill
-                                          sizes="(max-width: 768px) 100vw, 300px"
-                                          className="object-cover"
-                                          unoptimized
-                                        />
-                                      </div>
-                                    ) : (
-                                      <p className="whitespace-pre-wrap wrap-break-word">{message.body}</p>
-                                    )}
-                                  </div>
-                                  <div
-                                    className={`mt-2 flex gap-2 font-mono text-[9px] uppercase tracking-[0.12em] text-[#ff3434] ${message.mine ? "justify-end" : "justify-start"
-                                      }`}
-                                  >
-                                    <span className="border border-[#3b1111] px-2 py-1">Private</span>
-                                    <span className="border border-[#3b1111] px-2 py-1">Ephemeral</span>
-                                  </div>
-                                </article>
-                              </div>
-                            ),
-                          )}
-                        </div>
+                        <MessageList messages={messages} canRetry={online} onRetry={handleRetry} />
                       )}
                     </div>
 
@@ -402,28 +303,14 @@ export default function RoomPage() {
                       </button>
                     )}
 
-                    {connectionState === "DISCONNECTED" && (
-                      <div className="border-t border-[#3b1111] bg-[#2a0909] px-4 py-2 font-mono text-xs uppercase tracking-[0.12em] text-[#ff3434] animate-pulse">
-                        Connection lost. Messages are paused until the room reconnects.
+                    {(state?.notice || phase === "reconnecting") && (
+                      <div role="status" className="border-t border-[#3b1111] bg-[#2a0909] px-4 py-2 font-mono text-xs text-[#ff5248]">
+                        {state?.notice ?? "Connection lost. Reconnecting. Your messages are still here."}
                       </div>
                     )}
 
                     <form onSubmit={handleSendMessage} className="shrink-0 border-t border-[#3b1111] bg-black p-4 relative">
-                      {showGifPicker && (
-                        <GifPicker 
-                          onSelect={handleGifSelect}
-                          onClose={() => setShowGifPicker(false)}
-                        />
-                      )}
                       <div className="flex items-end gap-2">
-                        <button
-                          type="button"
-                          disabled={inputDisabled}
-                          onClick={() => setShowGifPicker((prev) => !prev)}
-                          className="h-16 w-16 shrink-0 border border-[#3b1111] bg-[#0d0d0d] flex items-center justify-center font-mono text-xs font-bold text-[#ff3434] hover:bg-[#1a0a0a] disabled:opacity-40 transition-colors"
-                        >
-                          GIF
-                        </button>
                         <textarea
                           value={draft}
                           onChange={(e) => setDraft(e.target.value)}
@@ -433,22 +320,20 @@ export default function RoomPage() {
                               e.currentTarget.form?.requestSubmit();
                             }
                           }}
-                          disabled={inputDisabled}
+                          aria-label="Message"
                           rows={1}
                           maxLength={4000}
                           placeholder={
-                            inputDisabled
-                              ? "SESSION_NOT_ACCEPTING_MESSAGES..."
-                              : "ENTER_COMMAND_OR_MESSAGE_HERE..."
+                            online ? "Type a message..." : "You can type now and send once connected..."
                           }
-                          className="max-h-28 min-h-16 flex-1 resize-none border-l-4 border-[#ff3434] bg-[#0d0d0d] px-5 py-4 font-mono text-sm leading-6 text-zinc-100 placeholder:text-[#7a2323] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                          className="max-h-28 min-h-16 min-w-0 flex-1 resize-none border-l-4 border-[#ff3434] bg-[#0d0d0d] px-5 py-4 font-mono text-sm leading-6 text-zinc-100 placeholder:text-[#7a2323] focus:outline-none"
                         />
                         <button
                           type="submit"
-                          disabled={inputDisabled || draft.trim().length === 0}
+                          disabled={!online || draft.trim().length === 0}
                           className="h-16 bg-[#e92727] px-6 font-mono text-xs font-bold uppercase tracking-[0.22em] text-black shadow-[0_0_22px_rgba(233,39,39,0.28)] disabled:cursor-not-allowed disabled:opacity-40 hover:bg-[#ff3434] transition-colors"
                         >
-                          Execute
+                          Send
                         </button>
                       </div>
                       <div className="mt-3 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-700">
@@ -462,7 +347,7 @@ export default function RoomPage() {
             </div>
           </section>
 
-          <aside className="hidden bg-[#0b0b0b] lg:flex lg:flex-col">
+          <aside className="hidden overflow-y-auto bg-[#0b0b0b] lg:flex lg:flex-col">
             <div className="space-y-7 p-6">
               <section>
                 <p className="border-b border-[#3b1111] pb-3 font-mono text-xs uppercase tracking-[0.22em] text-[#ff3434]">
@@ -474,18 +359,16 @@ export default function RoomPage() {
                       Room_ID
                     </p>
                     <p
-                      className="mt-1 text-xl text-zinc-100"
-                      suppressHydrationWarning
-                      style={{ fontFamily: "var(--font-space-grotesk)" }}
+                      className="mt-1 font-display text-xl text-zinc-100"
                     >
                       {roomId}
                     </p>
                     <button
-                      onClick={copyRoomCode}
-                      disabled={!roomId}
+                      onClick={copyLink}
+                      disabled={!key}
                       className="mt-3 inline-flex h-10 items-center justify-center border border-[#3b1111] px-4 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#ff3434] transition-colors hover:border-[#ff3434] hover:bg-[#ff3434]/10 disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      {didCopyCode ? "Copied" : "Copy ID"}
+                      {didCopy ? "Copied" : "Copy link"}
                     </button>
                   </div>
                   <div>
@@ -493,10 +376,9 @@ export default function RoomPage() {
                       Session_Time_Remaining
                     </p>
                     <p
-                      className={`mt-1 text-5xl ${dangerLevel === "normal" ? "text-[#ff3434]" : "text-[#ff3434]"} ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`}
-                      style={{ fontFamily: "var(--font-space-grotesk)" }}
+                      className={`mt-1 font-display text-5xl text-[#ff3434] ${dangerLevel === "critical" ? "animate-pulse font-bold" : ""}`}
                     >
-                      {formatClock(remainingMs)}
+                      {clock}
                     </p>
                     <div className="mt-4 h-1 bg-[#221010]">
                       <div
@@ -522,8 +404,8 @@ export default function RoomPage() {
                   Active_Identity
                 </p>
                 <div className="mt-5 border border-[#3b1111] bg-[#170b0b] px-4 py-3 font-mono text-sm uppercase tracking-[0.12em] text-zinc-200">
-                  <span className={`mr-2 inline-block h-2 w-2 shadow-[0_0_10px_rgba(255,52,52,0.8)] ${connectionState === "CONNECTED" ? "bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]" : "bg-[#ff3434]"}`} />
-                  {guestName}
+                  <span className={`mr-2 inline-block h-2 w-2 shadow-[0_0_10px_rgba(255,52,52,0.8)] ${online ? "bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]" : "bg-[#ff3434]"}`} />
+                  {state?.name ?? "..."}
                 </div>
               </section>
             </div>
@@ -533,10 +415,9 @@ export default function RoomPage() {
                 Warning: Destroying this room deletes the current session immediately.
               </div>
               <button
-                onClick={() => setShowDestroyConfirm(true)}
-                disabled={roomState !== "active" || connectionState !== "CONNECTED"}
-                className="h-16 w-full border-2 border-[#ff3434] text-lg font-bold uppercase tracking-[0.2em] text-[#ff3434] shadow-[0_0_28px_rgba(255,52,52,0.18)] hover:bg-[#ff3434] hover:text-black disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
-                style={{ fontFamily: "var(--font-space-grotesk)" }}
+                onClick={() => setConfirmingDestroy(true)}
+                disabled={!state?.name || phase === "closed"}
+                className="h-16 w-full border-2 border-[#ff3434] font-display text-lg font-bold uppercase tracking-[0.2em] text-[#ff3434] shadow-[0_0_28px_rgba(255,52,52,0.18)] hover:bg-[#ff3434] hover:text-black disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
               >
                 Destroy_Session
               </button>
@@ -545,32 +426,32 @@ export default function RoomPage() {
         </div>
       </div>
 
-      {showWarningPopup && (
+      {warning && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-md border border-[#ff3434] bg-[#090909] p-4 shadow-[0_0_20px_rgba(255,52,52,0.4)] animate-slide-up">
           <div className="flex items-center gap-3">
             <span className="flex h-2 w-2 shrink-0 animate-pulse bg-[#ff3434]"></span>
             <p className="font-mono text-xs uppercase tracking-[0.14em] text-[#ff3434]">
-              {showWarningPopup}
+              {warning}
             </p>
           </div>
         </div>
       )}
 
-      {showDestroyConfirm && (
+      {confirmingDestroy && phase !== "closed" && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 px-4 animate-fade-in">
           <div className="w-full max-w-md border border-[#ff3434] bg-[#090909] p-6 shadow-[0_0_50px_rgba(255,52,52,0.2)] animate-in">
             <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#ff3434]">
               Destructive_Command
             </p>
-            <h2 className="mt-3 text-3xl uppercase" style={{ fontFamily: "var(--font-space-grotesk)" }}>
+            <h2 className="mt-3 font-display text-3xl uppercase">
               Destroy this room?
             </h2>
             <p className="mt-4 text-sm leading-6 text-zinc-400">
-              All messages will be deleted immediately. This cannot be undone.
+              The room closes for everyone and its data is deleted. This cannot be undone.
             </p>
             <div className="mt-6 flex justify-end gap-3">
               <button
-                onClick={() => setShowDestroyConfirm(false)}
+                onClick={() => setConfirmingDestroy(false)}
                 className="h-11 border border-[#3b1111] px-5 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-300 hover:border-zinc-200 transition-colors"
               >
                 Keep Chat
@@ -590,11 +471,13 @@ export default function RoomPage() {
 }
 
 function FinalState({
-  state,
+  reason,
+  error,
   onCreateNewRoom,
   onGoHome,
 }: {
-  state: RoomState;
+  reason: CloseReason;
+  error: string | null;
   onCreateNewRoom: () => void;
   onGoHome: () => void;
 }) {
@@ -602,31 +485,31 @@ function FinalState({
     expired: {
       eyebrow: "Room expired",
       title: "This room has expired.",
-      body: "The 10-minute timer ended, so the chat and messages were deleted.",
+      body: "The 10-minute timer ended, so the room was deleted.",
       action: "Create New Room",
       onAction: onCreateNewRoom,
     },
     destroyed: {
       eyebrow: "Room destroyed",
       title: "This room was destroyed.",
-      body: "All messages were permanently deleted.",
+      body: "The room was deleted for everyone.",
       action: "Create New Room",
       onAction: onCreateNewRoom,
     },
-    invalid: {
-      eyebrow: "Invalid link",
-      title: "This room link is not valid.",
-      body: "The room may have expired, been destroyed, or never existed.",
+    gone: {
+      eyebrow: "Room not found",
+      title: "This room is gone.",
+      body: "It may have expired, been destroyed, or never existed.",
       action: "Return Home",
       onAction: onGoHome,
     },
-  }[state as "expired" | "destroyed" | "invalid"];
+  }[reason];
 
   return (
     <div className="flex flex-1 items-center justify-center p-6 text-center animate-in">
       <div className="max-w-md">
         <p className="text-[10px] uppercase tracking-[0.2em] text-[#ff5248]">{copy.eyebrow}</p>
-        <h2 className="mt-3 text-4xl uppercase" style={{ fontFamily: "var(--font-space-grotesk)" }}>
+        <h2 className="mt-3 font-display text-4xl uppercase">
           {copy.title}
         </h2>
         <p className="mt-4 text-sm leading-6 text-zinc-400">{copy.body}</p>
@@ -636,6 +519,7 @@ function FinalState({
         >
           {copy.action}
         </button>
+        {error && <p role="alert" className="mt-4 text-sm text-rose-400">{error}</p>}
       </div>
     </div>
   );

@@ -3,16 +3,14 @@
 :root {
   --background: #0e0e0e;
   --foreground: #ffffff;
-  --font-manrope: "Manrope", "Segoe UI", Arial, sans-serif;
-  --font-space-grotesk: "Space Grotesk", "Segoe UI", Arial, sans-serif;
-  --font-geist-mono: "Geist Mono", "Cascadia Code", Consolas, monospace;
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-manrope);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-manrope), "Segoe UI", Arial, sans-serif;
+  --font-display: var(--font-space-grotesk), "Segoe UI", Arial, sans-serif;
+  --font-mono: var(--font-geist-mono), Consolas, monospace;
   
   --animate-fade-in: fade-in 0.3s ease-out;
   --animate-slide-up: slide-up 0.4s cubic-bezier(0.16, 1, 0.3, 1);
@@ -44,5 +42,5 @@
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: var(--font-manrope);
+  font-family: var(--font-manrope), "Segoe UI", Arial, sans-serif;
 }

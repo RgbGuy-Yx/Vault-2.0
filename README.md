@@ -1,407 +1,73 @@
-# 🚀 Vault Anonymous Chat
+# Vault
 
-A a real-time, private chat application where users can create a room, share a link, and communicate instantly—without accounts.
-Every room is temporary and **self-destructs after 10 minutes** or can be destroyed instantly.
+Anonymous, real-time chat rooms that close after 10 minutes. No accounts.
 
----
+- Text is encrypted in the browser with AES-256-GCM. The key is the part of the link after the `#`, which browsers never send to a server.
+- Messages are relayed, never stored. If you're offline when one is sent, you won't get it later.
+- Any participant can destroy the room, which deletes its data and closes it for everyone.
 
-## 📖 Introduction
+The server can still see who is in a room (random names), when messages are sent and how long they are. Anyone with the full link can join and read new messages.
 
-Vault is a minimalist, ephemeral chat platform designed for **privacy-first real-time communication**. Unlike traditional chat apps, there are no accounts, no data retention, and no tracking—just temporary rooms that disappear.
+## How it fits together
 
-**Core Philosophy:**
-> Create a private chat → share link → everything disappears.
+| Part | Where | What it does |
+|---|---|---|
+| Web app | `/` (Next.js) | UI only |
+| Server | `/server` (Node, TypeScript) | Room API and WebSockets |
+| Redis | Upstash in production, Docker locally | Room state with a TTL, and pub/sub between servers |
 
-### Why Vault?
+You can run several servers against one Redis. They keep only open sockets and short-lived rate-limit counters in memory.
 
-* **No Sign-Up**: Just create a room and share a link
-* **Completely Anonymous**: Users get random names automatically
-* **Self-Destructing**: Rooms auto-expire in 10 minutes or instantly destroy
-* **Privacy-First**: No accounts, no logs, no tracking
-* **Real-Time**: Instant message delivery with WebSockets
+## Run locally
 
----
-
-## 🧱 Tech Stack
-
-### Frontend
-* **Next.js 16** (App Router)
-* **React 19** (UI framework)
-* **Tailwind CSS 4** (styling)
-* **Framer Motion** (animations)
-
-### Backend
-* **Next.js API Routes** (HTTP endpoints)
-* **Node.js WebSocket Server** (real-time messaging)
-* **TypeScript** (type safety)
-
-### Infrastructure & Data
-* **Upstash Redis** (state management + TTL-based expiry)
-* **HTTP Proxy** (dev environment routing)
-
-### Development
-* **TSX** (TypeScript executor)
-* **ESLint** (code quality)
-* **PostCSS** (CSS processing)
-
----
-
----
-
-## ✨ Features
-
-### 🔐 Anonymous & Private
-
-* No login required
-* Users get a random anonymous name
-
-### ⚡ Real-Time Messaging
-
-* Instant message delivery using WebSockets
-* Multiple users in a room
-
-### ⏳ Ephemeral Rooms
-
-* Rooms automatically expire after **10 minutes**
-* Redis TTL handles cleanup
-
-### 💣 Destroy Anytime
-
-* “Destroy Now” button instantly deletes:
-
-  * room
-  * messages
-  * connections
-
-### 🔗 Simple Sharing
-
-* Unique room link
-* Anyone with link can join
-
----
-
-## 🏗️ Architecture Overview
-
-### System Diagram
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    FRONTEND (Browser)                        │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  Next.js App Router + React Components               │  │
-│  │  - Chat UI (Messages, Input, Room Info)              │  │
-│  │  - Session Storage (participant name, client ID)     │  │
-│  │  - WebSocket Client Connection                       │  │
-│  └──────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-                         ↕
-                    [WebSocket]
-                    [HTTP REST]
-                         ↕
-┌─────────────────────────────────────────────────────────────┐
-│                    BACKEND (Node.js)                        │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  Next.js API Routes (HTTP Endpoints)                 │  │
-│  │  - POST /api/room/create → Generate room + store    │  │
-│  │  - POST /api/room/join → Validate room existence    │  │
-│  │  - POST /api/room/destroy → Mark room destroyed     │  │
-│  │  - POST /api/room/status → Check room state        │  │
-│  └──────────────────────────────────────────────────────┘  │
-│  ┌──────────────────────────────────────────────────────┐  │
-│  │  WebSocket Server (real-time messaging)              │  │
-│  │  - Connection handling (per-tab clientId tracking)   │  │
-│  │  - Message broadcasting to room participants         │  │
-│  │  - Room lifecycle event notifications                │  │
-│  │  - Graceful disconnection & reconnection             │  │
-│  └──────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
-                         ↕
-                    [Redis Protocol]
-                         ↕
-┌─────────────────────────────────────────────────────────────┐
-│            DATA LAYER (Upstash Redis)                       │
-│  - room:{roomId} → room state + metadata                   │
-│  - room-code:{code} → roomId mapping                       │
-│  - TTL: 600 seconds (auto-expiry on inactive rooms)        │
-│  - Participant tracking per room                           │
-│  - Message history (optional)                              │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Component Responsibilities
-
-**Frontend (Next.js App)**
-- Page routing and UI rendering
-- WebSocket connection lifecycle management
-- Message display and input handling
-- Session persistence via sessionStorage
-- Auto-reconnection on disconnect
-
-**Backend (API Routes)**
-- Room creation with unique code generation
-- Room validation and access control
-- Room destruction and cleanup triggers
-- Status monitoring
-
-**Backend (WebSocket Server)**
-- Bi-directional real-time communication
-- Message distribution to all room participants
-- Connection state tracking (per-tab via clientId)
-- Room lifecycle event propagation
-
-**Data Layer (Redis)**
-- Ephemeral room state storage
-- TTL-based automatic cleanup
-- Room code → Room ID mapping
-- Atomic operations for consistency
-
----
-
-## 🔄 Workflow & Data Flow
-
-### 1️⃣ **Room Creation Flow**
-
-```
-User clicks "Create Room"
-    ↓
-Frontend calls POST /api/room/create
-    ↓
-Backend generates:
-  - roomId (nanoid)
-  - roomCode (4-letter code)
-  - participantName (generated client-side)
-  - clientId (per-tab UUID)
-    ↓
-Backend stores in Redis:
-  - room:{roomId} = {code, createdAt, participants}
-  - room-code:{roomCode} = roomId
-  - TTL = 600s (10 minutes)
-    ↓
-Returns: { roomId, roomCode, participantName }
-    ↓
-Frontend redirects to: /room/{roomId}
-Frontend stores participantName in sessionStorage
-```
-
-### 2️⃣ **Room Join Flow**
-
-```
-User opens room link: /room/{roomId}
-    ↓
-Frontend checks sessionStorage:
-  - Has participantName? → use it
-  - No? → generate new anonymous name
-    ↓
-Frontend calls POST /api/room/join
-  - Validates room exists in Redis
-  - Checks TTL (not expired)
-  - Adds participant to room state
-    ↓
-If valid:
-  - Store clientId in localStorage (per-tab)
-  - Initiate WebSocket connection to /api/ws
-  - Send CONNECT event with { roomId, clientId, participantName }
-    ↓
-If invalid:
-  - Show error: "Room not found" or "Room expired"
-```
-
-### 3️⃣ **Messaging Flow**
-
-```
-User types message & sends
-    ↓
-Frontend creates:
-  {
-    type: "MESSAGE",
-    roomId,
-    clientId,
-    participantName,
-    content,
-    timestamp
-  }
-    ↓
-Sends via WebSocket to server
-    ↓
-WebSocket server receives message:
-  - Validates clientId is in room
-  - Stores message in Redis (optional)
-  - Broadcasts to ALL clients in room
-    ↓
-All clients receive:
-  - Append message to chat UI
-  - Display participant name + content + timestamp
-  - Handle scroll-to-latest
-    ↓
-Sender sees own message after broadcast
-```
-
-### 4️⃣ **Room Destruction Flow**
-
-```
-User clicks "Destroy Room" button
-    ↓
-Frontend calls POST /api/room/destroy
-  - Body: { roomId }
-    ↓
-Backend:
-  - Marks room as destroyed in Redis
-  - Removes from Redis (or sets TTL to 0)
-  - Calls internal WebSocket hook: /api/ws/internal/destroy
-    ↓
-WebSocket server:
-  - Broadcasts ROOM_DESTROYED event to all clients in room
-    ↓
-All clients receive ROOM_DESTROYED:
-  - Close WebSocket connection
-  - Show UI: "This room has been destroyed"
-  - Disable message input
-  - Show "Create New Room" button
-    ↓
-All participants disconnected from room
-```
-
-### 5️⃣ **Auto-Expiry Flow (TTL)**
-
-```
-Room created with TTL = 600s
-    ↓
-After 10 minutes: Redis auto-deletes room key
-    ↓
-Clients don't get notification from Redis (limitation)
-  → Must use polling or heartbeat
-    ↓
-Frontend /api/room/status endpoint (polling):
-  - Called every 30-60 seconds
-  - If room not found → trigger cleanup UI
-    ↓
-Client shows: "Room has expired"
-Clean up UI state
-```
-
-### 6️⃣ **Reconnection Flow**
-
-```
-WebSocket disconnects (network issue)
-    ↓
-Frontend WebSocket error handler:
-  - Detects disconnection
-  - Stores clientId locally
-  - Attempts reconnect with exponential backoff
-    ↓
-Reconnects successfully:
-  - Sends CONNECT again with same clientId
-  - Server recognizes clientId → replaces stale connection
-  - Avoids duplicate event handling
-    ↓
-If room destroyed during offline:
-  - ROOM_DESTROYED event on reconnect
-  - OR status check returns 404
-    ↓
-Graceful degradation
-```
-
----
-
----
-
-## 📁 Project Structure
-
-```bash
-/app
-  /api
-    /room
-      /create
-      /join
-      /destroy
-  /room/[id]
-    page.tsx
-
-/components
-  ChatMessages.tsx
-  MessageInput.tsx
-  DestroyButton.tsx
-
-/hooks
-  useChat.ts
-
-/lib
-  redis.ts
-  ws.ts
-```
-
----
-
-## ⚙️ Environment Variables
-
-Create a `.env.local` file:
-
-```env
-UPSTASH_REDIS_REST_URL=your_url
-UPSTASH_REDIS_REST_TOKEN=your_token
-```
-
----
-
-## 🧪 How It Works (Quick Reference)
-
-Detailed workflows above. Quick steps:
-
-### 1. Create Room
-* Generates unique `roomId` + `roomCode`
-* Stores in Redis with 10-minute TTL
-* Returns room link to share
-
-### 2. Join Room
-* Validates room exists in Redis
-* Connects via WebSocket with unique `clientId`
-* Loads previous messages (if stored)
-
-### 3. Send Message
-* Client sends via WebSocket
-* Server validates & broadcasts to all participants
-* Clients receive and display in real-time
-
-### 4. Destroy Room
-* Any participant can click "Destroy"
-* API removes room from Redis immediately
-* WebSocket broadcasts `ROOM_DESTROYED` to all
-* All clients disconnect and show "room destroyed" UI
-
-### 5. Auto-Expiry
-* Redis TTL deletes room after 10 minutes
-* Frontend polls `/api/room/status` periodically
-* If room not found → triggers cleanup UI
-
----
-
-
-## 🚀 Running Locally
+Needs Node 22.9+ and Docker.
 
 ```bash
 npm install
-npm run dev
+cp .env.example .env
+npm run redis        # local Redis in Docker
+npm run dev:server   # terminal 1
+npm run dev          # terminal 2, then open http://localhost:3000
 ```
 
-Then open:
+Production builds:
 
+```bash
+npm run build:server && npm run start:server
+npm run build && npm start
 ```
-http://localhost:3000
+
+## Configuration
+
+| Variable | Used by | Notes |
+|---|---|---|
+| `NEXT_PUBLIC_API_URL` | Web app, at build time | For example `https://api.example.com` |
+| `NEXT_PUBLIC_WS_URL` | Web app, at build time | For example `wss://api.example.com` |
+| `ALLOWED_ORIGINS` | Server | Exact web app origins, separated by commas |
+| `REDIS_URL` | Server | Must be `rediss://` unless Redis is on localhost |
+| `TRUST_PROXY_HOPS` | Server, optional | Reverse proxies in front of it. **Set to 1 behind Caddy**, or all visitors share one rate limit |
+| `API_PORT`, `API_HOST` | Server, optional | Default `4000` and `0.0.0.0` |
+
+## Checks
+
+```bash
+npm run lint
+npm run typecheck
+npm test             # server and client logic, needs Redis
+npm run test:e2e     # two browsers on production builds; build first
 ```
 
----
+The browser test uses installed Chrome and Edge. Set `E2E_BROWSERS=chrome` to use one.
 
+## API
 
+Every request needs an allowed `Origin`. Types are in `server/src/protocol.ts`.
 
----
+| Request | Result |
+|---|---|
+| `POST /api/rooms` | Creates a room and returns the creator's session |
+| `POST /api/rooms/:id/join` | Returns a new participant's session |
+| `POST /api/rooms/:id/destroy` | Needs `Authorization: Bearer <token>` |
+| `GET /health` | 200 when connected to Redis. Sends no Redis commands |
 
-## 🤝 Contribution
-
-Feel free to:
-
-* improve reliability
-* optimize performance
-* refine UX
-
----
-
+The WebSocket is at `/ws`. The first frame must be `{"type":"auth","roomId","token"}`.

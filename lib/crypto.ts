@@ -31,6 +31,7 @@ export async function importKey(encoded: string): Promise<CryptoKey> {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
+  if (bytes.length * 8 !== KEY_LENGTH) throw new Error("Wrong key length");
   return crypto.subtle.importKey(
     "raw",
     bytes,

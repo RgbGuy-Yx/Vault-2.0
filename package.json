@@ -1,39 +1,42 @@
 {
-  "name": "chat",
-  "version": "0.1.0",
+  "name": "vault",
+  "version": "0.2.0",
   "private": true,
+  "engines": {
+    "node": ">=22.9"
+  },
+  "workspaces": [
+    "server"
+  ],
   "scripts": {
-    "dev": "cross-env NODE_ENV=development tsx dev-server.ts",
-    "dev:ws": "cross-env NODE_ENV=development tsx server.ts",
-    "dev:next": "next dev",
+    "redis": "docker compose up -d --wait redis",
+    "dev": "next dev",
+    "dev:server": "npm run dev -w server",
     "build": "next build",
-    "start": "cross-env NODE_ENV=production tsx server.ts",
-    "lint": "eslint"
+    "build:server": "npm run build -w server",
+    "start": "next start",
+    "start:server": "npm run start -w server",
+    "lint": "eslint",
+    "typecheck": "next typegen && tsc --noEmit && npm run typecheck -w server",
+    "test": "npm run test -w server",
+    "test:e2e": "node --import tsx e2e/two-browsers.mts"
   },
   "dependencies": {
-    "@upstash/redis": "^1.37.0",
-    "cross-env": "^10.1.0",
-    "dotenv": "^17.4.2",
     "framer-motion": "^12.38.0",
-    "http-proxy": "^1.18.1",
-    "lucide-react": "^1.14.0",
-    "nanoid": "^5.1.9",
-    "next": "^16.2.4",
-    "react": "^19.2.5",
-    "react-dom": "^19.2.5",
-    "tsx": "^4.21.0",
-    "ws": "^8.20.0"
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
-    "@types/http-proxy": "^1.17.17",
-    "@types/node": "^20",
+    "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "@types/ws": "^8.18.1",
     "eslint": "^9",
-    "eslint-config-next": "16.2.4",
+    "eslint-config-next": "^16.5.3",
+    "playwright-core": "^1.66.1",
     "tailwindcss": "^4",
+    "tsx": "^4.23.16",
     "typescript": "^5"
   }
 }
