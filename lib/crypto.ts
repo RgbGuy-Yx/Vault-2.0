@@ -41,13 +41,23 @@ export async function importKey(encoded: string): Promise<CryptoKey> {
   );
 }
 
-export async function encrypt(key: CryptoKey, plaintext: string): Promise<string> {
+/** A fresh IV, then the ciphertext. */
+export async function encryptBytes(key: CryptoKey, plain: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
   const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
-  const encoded = new TextEncoder().encode(plaintext);
-  const ciphertext = await crypto.subtle.encrypt({ name: ALGO, iv }, key, encoded);
+  const ciphertext = await crypto.subtle.encrypt({ name: ALGO, iv }, key, plain);
   const combined = new Uint8Array(iv.length + ciphertext.byteLength);
   combined.set(iv);
   combined.set(new Uint8Array(ciphertext), iv.length);
+  return combined;
+}
+
+export async function decryptBytes(key: CryptoKey, combined: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const iv = combined.slice(0, IV_LENGTH);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: ALGO, iv }, key, combined.slice(IV_LENGTH)));
+}
+
+export async function encrypt(key: CryptoKey, plaintext: string): Promise<string> {
+  const combined = await encryptBytes(key, new TextEncoder().encode(plaintext));
   let binary = "";
   for (let i = 0; i < combined.length; i++) {
     binary += String.fromCharCode(combined[i]);
@@ -66,8 +76,5 @@ export async function decrypt(key: CryptoKey, encoded: string): Promise<string> 
   for (let i = 0; i < binary.length; i++) {
     combined[i] = binary.charCodeAt(i);
   }
-  const iv = combined.slice(0, IV_LENGTH);
-  const ciphertext = combined.slice(IV_LENGTH);
-  const plain = await crypto.subtle.decrypt({ name: ALGO, iv }, key, ciphertext);
-  return new TextDecoder().decode(plain);
+  return new TextDecoder().decode(await decryptBytes(key, combined));
 }

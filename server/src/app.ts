@@ -56,7 +56,7 @@ async function discardBody(req: IncomingMessage): Promise<void> {
 
 export async function startServer(config: Config) {
   const store = new Store(config.redisUrl);
-  const hub = new Hub(store);
+  const hub = new Hub(store, config.mediaInOpenRooms);
   const socketLimit = new MinuteCounter(config.limits.socketsPerMinute);
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
 

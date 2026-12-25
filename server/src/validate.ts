@@ -1,3 +1,4 @@
+import { MAX_MEDIA_BYTES, MAX_VOICE_SECONDS } from "./media.js";
 import type { ClientFrame } from "./protocol.js";
 
 const ROOM_ID = /^[A-Za-z0-9_-]{8}$/;
@@ -17,6 +18,8 @@ export const isBody = (body: string, open: boolean) =>
 export const MAX_FRAME_BYTES = 17 * 1024;
 
 export const isRoomId = (value: unknown): value is string => typeof value === "string" && ROOM_ID.test(value);
+const isInteger = (value: unknown, min: number, max: number): value is number =>
+  Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
 export const isToken = (value: unknown): value is string => typeof value === "string" && TOKEN.test(value);
 
 export function parseFrame(raw: string): ClientFrame | null {
@@ -28,11 +31,16 @@ export function parseFrame(raw: string): ClientFrame | null {
   }
   if (typeof frame !== "object" || frame === null) return null;
 
-  const { type, roomId, token, cid, body, target } = frame as Record<string, unknown>;
+  const { type, roomId, token, cid, body, target, size, seconds } = frame as Record<string, unknown>;
   if (type === "auth" && isRoomId(roomId) && isToken(token)) return { type, roomId, token };
   if (type === "send" && typeof cid === "string" && UUID.test(cid) && typeof body === "string") {
     return { type, cid, body };
   }
+  if (type === "media" && typeof cid === "string" && UUID.test(cid) &&
+    isInteger(size, 1, MAX_MEDIA_BYTES) && isInteger(seconds, 0, MAX_VOICE_SECONDS)) {
+    return { type, cid, size, seconds };
+  }
+  if (type === "report" && typeof target === "string" && UUID.test(target)) return { type, target };
   if (type === "vote" && typeof target === "string" && (target === "room" || UUID.test(target))) return { type, target };
   return null;
 }

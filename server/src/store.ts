@@ -1,8 +1,9 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { Redis, type RedisOptions, type Result } from "ioredis";
 import { log } from "./log.js";
+import type { MediaKind } from "./media.js";
 import { randomName } from "./names.js";
-import type { ChatFrame, RoomFrame, Session } from "./protocol.js";
+import type { ChatFrame, RemovedFrame, RoomFrame, Session } from "./protocol.js";
 
 /*
  * A room is one Redis hash, so it lives and dies as a unit:
@@ -17,11 +18,17 @@ import type { ChatFrame, RoomFrame, Session } from "./protocol.js";
  *   c:<id>         the participant's latest connection
  *   v:<target>:<id>  a vote
  *   b:<addressHash>  kicked, so not seated here again
+ *   m:<id>         sent media: their addressHash, so they can be blocked after leaving
+ *   m:<id>:<kind>  how many photos or voice notes they sent
+ *   r:<target>:<id>  a report
  * Messages are never stored. They are only published to the room's channel.
+ * Photos and voice notes never reach Redis at all.
  */
 const PRIVATE_SEATS = 2;
 const OPEN_SEATS = 5;
 const OPEN_MIN_LEFT_MS = 3 * 60 * 1000;
+const MEDIA_LIMITS: Record<MediaKind, number> = { photo: 3, voice: 5 };
+const REPORTS_TO_REMOVE = 2;
 const OPEN = "open";
 const CLOSED = "closed";
 
@@ -51,7 +58,7 @@ local function vacate(key, channel, id)
     if string.sub(field, 1, 2) == 't:' then
       local seat, name = parse(redis.call('HGET', key, field))
       if seat == id then redis.call('HDEL', key, field, 'u:' .. name) end
-    elseif string.sub(field, 1, 2) ~= 'b:' and string.find(field, id, 1, true) then
+    elseif not string.find(field, '^[bmr]:') and string.find(field, id, 1, true) then
       redis.call('HDEL', key, field)
     end
   end
@@ -170,6 +177,39 @@ local seq = redis.call('HINCRBY', KEYS[1], 'seq', 1)
 redis.call('PUBLISH', ARGV[1], seq .. '|' .. ARGV[2])
 return seq`,
   },
+  // Numbers a photo or voice note. In open rooms, also counts it against the sender's limit.
+  vaultMedia: {
+    numberOfKeys: 1,
+    lua: `${SEAT_LIB}
+local seat = redis.call('HGET', KEYS[1], 't:' .. ARGV[1])
+if not seat then return 0 end
+if ARGV[2] ~= '' then
+  local id, _, address = parse(seat)
+  redis.call('HSET', KEYS[1], 'm:' .. id, address)
+  if redis.call('HINCRBY', KEYS[1], 'm:' .. id .. ':' .. ARGV[2], 1) > tonumber(ARGV[3]) then return -1 end
+end
+return redis.call('HINCRBY', KEYS[1], 'seq', 1)`,
+  },
+  // Works on people who sent media, even after they leave.
+  vaultReport: {
+    numberOfKeys: 1,
+    lua: `${SEAT_LIB}
+local seat, target = redis.call('HGET', KEYS[1], 't:' .. ARGV[1]), ARGV[2]
+local address = redis.call('HGET', KEYS[1], 'm:' .. target)
+if not seat or not address then return 0 end
+local me, prefix, reports, seated = parse(seat), 'r:' .. target .. ':', 0, false
+if me == target or redis.call('HSETNX', KEYS[1], prefix .. me, 1) == 0 then return 0 end
+local all = redis.call('HGETALL', KEYS[1])
+for i = 1, #all, 2 do
+  if string.sub(all[i], 1, #prefix) == prefix then reports = reports + 1 end
+  if string.sub(all[i], 1, 2) == 't:' and parse(all[i + 1]) == target then seated = true end
+end
+if reports ~= ${REPORTS_TO_REMOVE} then return 1 end
+redis.call('HSET', KEYS[1], 'b:' .. address, 1)
+redis.call('PUBLISH', ARGV[3], 'removed|' .. cjson.encode({from = target}))
+if seated then vacate(KEYS[1], ARGV[3], target) end
+return 1`,
+  },
   vaultDestroy: {
     numberOfKeys: 1,
     lua: `
@@ -196,6 +236,8 @@ declare module "ioredis" {
     vaultLeave(key: string, tokenHash: string, connectionId: string, channel: string): Result<number, Context>;
     vaultVote(key: string, tokenHash: string, target: string, channel: string): Result<number, Context>;
     vaultSend(key: string, channel: string, message: string, tokenHash: string): Result<number, Context>;
+    vaultMedia(key: string, tokenHash: string, kind: string, limit: number): Result<number, Context>;
+    vaultReport(key: string, tokenHash: string, target: string, channel: string): Result<number, Context>;
     vaultDestroy(key: string, tokenHash: string, channel: string): Result<string, Context>;
     vaultLimit(key: string, windowMs: number): Result<number, Context>;
   }
@@ -207,7 +249,7 @@ export type Access =
   | { status: "gone" | "denied" };
 
 export type ChannelEvent =
-  | { type: "message"; frame: ChatFrame | RoomFrame }
+  | { type: "message"; frame: ChatFrame | RoomFrame | RemovedFrame }
   | { type: "destroyed" };
 
 const roomKey = (roomId: string) => `room:${roomId}`;
@@ -261,8 +303,8 @@ export class Store {
       const split = payload.indexOf("|");
       const kind = payload.slice(0, split);
       const data = JSON.parse(payload.slice(split + 1));
-      const frame = kind === "room" ? { type: "room", ...data } : { type: "message", seq: Number(kind), ...data };
-      this.onEvent(roomId, { type: "message", frame: frame as ChatFrame | RoomFrame });
+      const frame = kind === "room" || kind === "removed" ? { type: kind, ...data } : { type: "message", seq: Number(kind), ...data };
+      this.onEvent(roomId, { type: "message", frame: frame as ChatFrame | RoomFrame | RemovedFrame });
     });
   }
 
@@ -322,6 +364,16 @@ export class Store {
   async publish(roomId: string, tokenHash: string, message: Omit<ChatFrame, "type" | "seq">): Promise<number | null> {
     const seq = await this.commands.vaultSend(roomKey(roomId), channelOf(roomId), JSON.stringify(message), tokenHash);
     return seq === 0 ? null : seq;
+  }
+
+  /** The sequence number for a photo or voice note. `kind` is null in private rooms: the server can't tell. */
+  async numberMedia(roomId: string, tokenHash: string, kind: MediaKind | null): Promise<number | "gone" | "limit"> {
+    const seq = await this.commands.vaultMedia(roomKey(roomId), tokenHash, kind ?? "", kind ? MEDIA_LIMITS[kind] : 0);
+    return seq === 0 ? "gone" : seq === -1 ? "limit" : seq;
+  }
+
+  async report(roomId: string, tokenHash: string, target: string): Promise<void> {
+    await this.commands.vaultReport(roomKey(roomId), tokenHash, target, channelOf(roomId));
   }
 
   async vote(roomId: string, tokenHash: string, target: string): Promise<void> {

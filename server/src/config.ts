@@ -5,6 +5,7 @@ export type Config = {
   allowedOrigins: ReadonlySet<string>;
   trustProxyHops: number;
   roomTtlMs: number;
+  mediaInOpenRooms: boolean;
   limits: {
     createPerMinute: number;
     joinPerMinute: number;
@@ -30,6 +31,13 @@ function integer(env: Env, name: string, fallback: number, max: number): number 
     throw new Error(`${name} must be a whole number from 0 to ${max}`);
   }
   return value;
+}
+
+function boolean(env: Env, name: string, fallback: boolean): boolean {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (raw !== "true" && raw !== "false") throw new Error(`${name} must be true or false`);
+  return raw === "true";
 }
 
 function parseOrigins(raw: string): Set<string> {
@@ -69,6 +77,7 @@ export function loadConfig(env: Env): Config {
     allowedOrigins: parseOrigins(required(env, "ALLOWED_ORIGINS")),
     trustProxyHops: integer(env, "TRUST_PROXY_HOPS", 0, 10),
     roomTtlMs: 10 * 60 * 1000,
+    mediaInOpenRooms: boolean(env, "MEDIA_IN_OPEN_ROOMS", true),
     limits: { createPerMinute: 10, joinPerMinute: 30, socketsPerMinute: 60 },
   };
 }

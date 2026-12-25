@@ -1,12 +1,26 @@
-import type { ChatFrame, ClientFrame, CloseReason, RoomFrame, ServerFrame, Session } from "@/server/src/protocol";
+import type {
+  ChatFrame, ClientFrame, CloseReason, MediaFrame, RoomFrame, SendErrorCode, ServerFrame, Session,
+} from "@/server/src/protocol";
+import { MAX_VOICE_SECONDS, type MediaKind, sniffMedia } from "../server/src/media";
 import { ApiFailure, destroyRoom, joinRoom } from "./api";
-import { decrypt, encrypt } from "./crypto";
+import { decrypt, decryptBytes, encrypt, encryptBytes } from "./crypto";
+import type { MediaBytes } from "./media";
 
 const CONNECT_TIMEOUT_MS = 10_000;
 const ACK_TIMEOUT_MS = 10_000;
+const MEDIA_ACK_TIMEOUT_MS = 70_000;
+const CHUNK_BYTES = 16 * 1024;
 const BACKOFF_BASE_MS = 500;
 const BACKOFF_CAP_MS = 15_000;
 const UNAUTHORIZED = 4001;
+
+const SEND_ERRORS: Record<SendErrorCode, string> = {
+  rate_limited: "You're sending too fast. Wait a moment.",
+  unavailable: "The server couldn't send this.",
+  media_type: "This file type isn't allowed.",
+  media_limit: "You've reached the limit of 3 photos and 5 voice notes in this room.",
+  media_off: "Photos and voice notes are switched off in open rooms.",
+};
 
 export type ChatMessage = {
   key: string;
@@ -23,6 +37,8 @@ export type ChatMessage = {
   error?: string;
   /** The payload exactly as the server handles it. */
   payload?: string;
+  /** `url` is a local blob URL, freed when the room closes. */
+  media?: { kind: MediaKind; url: string; seconds: number };
 };
 
 export type ChatState = {
@@ -36,6 +52,8 @@ export type ChatState = {
   people: RoomFrame["people"];
   votes: RoomFrame["votes"];
   messages: ChatMessage[];
+  /** Whether photos and voice notes can be sent here. */
+  canSendMedia: boolean;
   /** Why the last connection attempt or destroy failed, if it did. */
   notice: string | null;
 };
@@ -68,7 +86,7 @@ export function backoffDelay(attempt: number, random = Math.random()): number {
 export class ChatClient {
   private state: ChatState = {
     phase: "connecting", closedReason: null, name: null, expiresAt: null, me: null, people: [], votes: {}, messages: [],
-    notice: null,
+    canSendMedia: false, notice: null,
   };
   private readonly listeners = new Set<() => void>();
   private session: Session | null;
@@ -81,6 +99,13 @@ export class ChatClient {
   private connectTimer?: ReturnType<typeof setTimeout>;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private readonly ackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** What to send for each unconfirmed photo or voice note. */
+  private readonly unsent = new Map<string, { bytes: MediaBytes; seconds: number }>();
+  /** Media is sent one at a time: these wait for `uploading` to finish. */
+  private uploads: string[] = [];
+  private uploading: { cid: string; payload?: MediaBytes } | null = null;
+  /** The next binary frame belongs to this one. */
+  private incoming: MediaFrame | null = null;
   // Encryption is asynchronous. These chains keep messages in order.
   private outbox: Promise<void> = Promise.resolve();
   private inbox: Promise<void> = Promise.resolve();
@@ -107,6 +132,8 @@ export class ChatClient {
     clearTimeout(this.retryTimer);
     clearTimeout(this.expiryTimer);
     this.dropSocket();
+    this.unsent.clear();
+    for (const { media } of this.state.messages) if (media) URL.revokeObjectURL(media.url);
   }
 
   /** Skips the current wait, for example when the device comes back online. */
@@ -119,15 +146,47 @@ export class ChatClient {
   send(text: string): boolean {
     const body = text.trim();
     if (!body || this.state.phase !== "online") return false;
+    this.transmit(this.addMine({ body }), body);
+    return true;
+  }
+
+  sendMedia(bytes: MediaBytes, seconds: number): boolean {
+    const media = openMedia(bytes, seconds);
+    if (!media || this.stopped) return false;
+    const cid = this.addMine({ body: "", media });
+    this.unsent.set(cid, { bytes, seconds });
+    if (this.state.phase === "online") this.queueUpload(cid);
+    else this.fail(cid, "You're offline.");
+    return true;
+  }
+
+  /** Hides the item here at once. The server acts when a second person reports the same sender. */
+  report(key: string): void {
+    const message = this.find(key);
+    if (!message?.media || !this.socket || this.state.phase !== "online") return;
+    this.hideMedia((m) => m.key === key, "You reported this.");
+    this.transmitFrame(this.socket, { type: "report", target: message.from });
+  }
+
+  private addMine(content: Pick<ChatMessage, "body" | "media">): string {
     const cid = crypto.randomUUID();
     this.update({
       messages: [...this.state.messages, {
         key: cid, kind: "chat", order: Infinity, from: this.session?.participantId ?? "",
-        sender: "You", body, at: Date.now(), mine: true, status: "sending",
+        sender: "You", at: Date.now(), mine: true, status: "sending", ...content,
       }],
     });
-    this.transmit(cid, body);
-    return true;
+    return cid;
+  }
+
+  private hideMedia(which: (message: ChatMessage) => boolean, body: string): void {
+    this.update({
+      messages: this.state.messages.map((message) => {
+        if (!message.media || !which(message)) return message;
+        URL.revokeObjectURL(message.media.url);
+        return { ...message, body, media: undefined };
+      }),
+    });
   }
 
   /** Resends with the same ID, so a message that did arrive isn't shown twice. */
@@ -135,7 +194,8 @@ export class ChatClient {
     const message = this.state.messages.find((m) => m.key === cid);
     if (message?.status !== "failed" || this.state.phase !== "online") return;
     this.patch(cid, { status: "sending", error: undefined });
-    this.transmit(cid, message.body);
+    if (message.media) this.queueUpload(cid);
+    else this.transmit(cid, message.body);
   }
 
   vote(target: string): void {
@@ -189,6 +249,7 @@ export class ChatClient {
   private openSocket(session: Session): void {
     const open = this.options.openSocket ?? ((url: string) => new WebSocket(url));
     const socket = open(`${this.options.wsUrl}/ws`);
+    socket.binaryType = "arraybuffer";
     this.socket = socket;
     this.connectTimer = setTimeout(() => this.lost(socket, null), CONNECT_TIMEOUT_MS);
 
@@ -196,7 +257,9 @@ export class ChatClient {
       this.transmitFrame(socket, { type: "auth", roomId: session.roomId, token: session.token });
     });
     socket.addEventListener("message", (event) => {
-      if (socket === this.socket) this.receive(JSON.parse(String(event.data)) as ServerFrame);
+      if (socket !== this.socket) return;
+      if (typeof event.data === "string") this.receive(JSON.parse(event.data) as ServerFrame);
+      else this.receiveMedia(new Uint8Array(event.data as ArrayBuffer));
     });
     // An "error" event is always followed by "close".
     socket.addEventListener("close", (event) => this.lost(socket, event.code));
@@ -220,7 +283,10 @@ export class ChatClient {
     this.socket = null;
     clearTimeout(this.connectTimer);
     socket?.close();
-    for (const cid of [...this.ackTimers.keys()]) this.fail(cid, "Connection lost before this was confirmed.");
+    this.incoming = null;
+    const waiting = this.uploads;
+    this.uploads = [];
+    for (const cid of [...this.ackTimers.keys(), ...waiting]) this.fail(cid, "Connection lost before this was confirmed.");
   }
 
   private scheduleRetry(notice: string | null): void {
@@ -239,6 +305,17 @@ export class ChatClient {
         this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
         this.inbox = this.inbox.then(() => this.show(frame));
         break;
+      case "media":
+        this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
+        this.incoming = frame;
+        break;
+      case "ready":
+        if (this.socket && this.uploading?.cid === frame.cid) void this.stream(this.socket, this.uploading);
+        break;
+      case "removed":
+        // Queued, so media still being opened is hidden too.
+        this.inbox = this.inbox.then(() => this.hideMedia(({ from }) => from === frame.from, "Removed after reports."));
+        break;
       case "room":
         this.update({ people: frame.people, votes: frame.votes });
         break;
@@ -250,9 +327,11 @@ export class ChatClient {
           this.update({ notice: "Your vote wasn't counted. Try again." });
           break;
         }
-        this.fail(frame.cid, frame.code === "rate_limited"
-          ? "You're sending too fast. Wait a moment."
-          : "The server couldn't send this.");
+        if (frame.cid === "report") {
+          this.update({ notice: "Your report wasn't counted, but the item stays hidden for you." });
+          break;
+        }
+        this.fail(frame.cid, SEND_ERRORS[frame.code]);
         break;
       case "closed":
         this.finish(frame.reason);
@@ -276,7 +355,7 @@ export class ChatClient {
       messages.push(this.systemMessage("Reconnected. Messages sent while you were offline can't be recovered.", frame.seq));
     }
     this.lastSeq = Math.max(this.lastSeq ?? 0, frame.seq);
-    this.update({ phase: "online", name, me: frame.participantId, expiresAt, notice: null, messages: sorted(messages) });
+    this.update({ phase: "online", name, me: frame.participantId, expiresAt, notice: null, canSendMedia: frame.media, messages: sorted(messages) });
   }
 
   private systemMessage(body: string, afterSeq: number): ChatMessage {
@@ -315,12 +394,93 @@ export class ChatClient {
     });
   }
 
-  private transmit(cid: string, body: string): void {
+  private receiveMedia(bytes: MediaBytes): void {
+    const frame = this.incoming;
+    this.incoming = null;
+    if (frame) this.inbox = this.inbox.then(() => this.showMedia(frame, bytes));
+  }
+
+  private async showMedia(frame: MediaFrame, bytes: MediaBytes): Promise<void> {
+    const key = `${frame.from}:${frame.cid}`;
+    if (this.find(key) || this.find(frame.cid)) return;
+    let { name, seconds } = frame;
+    let content: Uint8Array<ArrayBuffer> | null = bytes;
+    if (this.options.key) try {
+      const plain = await decryptBytes(this.options.key, bytes);
+      const nameEnd = plain.indexOf(10);
+      const headerEnd = plain.indexOf(10, nameEnd + 1);
+      name = new TextDecoder().decode(plain.subarray(0, nameEnd));
+      seconds = Number(new TextDecoder().decode(plain.subarray(nameEnd + 1, headerEnd)));
+      content = plain.slice(headerEnd + 1);
+    } catch {
+      name = "Unknown";
+      content = null;
+    }
+    if (this.stopped) return;
+    const mine = frame.from === this.session?.participantId;
+    const media = content ? openMedia(content, seconds) : undefined;
+    this.update({
+      messages: sorted([...this.state.messages, {
+        key, kind: "chat", order: frame.seq, from: frame.from, sender: mine ? "You" : name,
+        body: media ? "" : "[This attachment couldn't be opened]", at: frame.at, mine, status: "sent", media,
+        payload: describe(bytes),
+      }]),
+    });
+  }
+
+  private queueUpload(cid: string): void {
+    this.uploads.push(cid);
+    if (!this.uploading) void this.nextUpload();
+  }
+
+  private async nextUpload(): Promise<void> {
+    const cid = this.uploads.shift();
+    const item = cid && this.unsent.get(cid);
+    if (!item) return;
+    const upload: { cid: string; payload?: MediaBytes } = { cid };
+    this.uploading = upload;
+    this.expectAck(cid, MEDIA_ACK_TIMEOUT_MS);
+    const { key } = this.options;
+    let payload = item.bytes;
+    if (key) try {
+      // The name and duration are encrypted too. The type is read from the bytes.
+      const header = new TextEncoder().encode(`${this.session?.name}\n${item.seconds}\n`);
+      const plain = new Uint8Array(header.length + item.bytes.length);
+      plain.set(header);
+      plain.set(item.bytes, header.length);
+      payload = await encryptBytes(key, plain);
+    } catch {
+      this.fail(cid, "This couldn't be encrypted.");
+      return;
+    }
+    // The connection may have dropped while encrypting.
+    if (this.uploading !== upload || !this.socket) return;
+    upload.payload = payload;
+    this.patch(cid, { payload: describe(payload) });
+    this.transmitFrame(this.socket, { type: "media", cid, size: payload.length, seconds: key ? 0 : item.seconds });
+  }
+
+  /** Sends in small pieces, so text messages can go in between. */
+  private async stream(socket: WebSocket, upload: { payload?: MediaBytes }): Promise<void> {
+    const { payload } = upload;
+    if (!payload) return;
+    for (let at = 0; at < payload.length; at += CHUNK_BYTES) {
+      while (socket.bufferedAmount > 4 * CHUNK_BYTES) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (socket !== this.socket || this.uploading !== upload) return;
+      socket.send(payload.subarray(at, at + CHUNK_BYTES));
+    }
+  }
+
+  private expectAck(cid: string, timeoutMs: number): void {
     this.ackTimers.set(cid, setTimeout(() => {
       this.fail(cid, "The server didn't confirm this.");
       // Silence usually means a dead connection that hasn't been noticed yet.
       if (this.socket) this.lost(this.socket, null);
-    }, ACK_TIMEOUT_MS));
+    }, timeoutMs));
+  }
+
+  private transmit(cid: string, body: string): void {
+    this.expectAck(cid, ACK_TIMEOUT_MS);
 
     this.outbox = this.outbox.then(async () => {
       // Names never contain a newline, so the first one ends the name.
@@ -339,6 +499,7 @@ export class ChatClient {
 
   private confirm(cid: string, seq: number, at: number): void {
     this.clearAck(cid);
+    this.unsent.delete(cid);
     // The ack and our own copy of the message both arrive; the first one wins.
     if (this.find(cid)?.status === "sent") return;
     this.patch(cid, { status: "sent", order: seq, at, error: undefined });
@@ -352,6 +513,9 @@ export class ChatClient {
   private clearAck(cid: string): void {
     clearTimeout(this.ackTimers.get(cid));
     this.ackTimers.delete(cid);
+    if (this.uploading?.cid !== cid) return;
+    this.uploading = null;
+    void this.nextUpload();
   }
 
   private find(key: string): ChatMessage | undefined {
@@ -376,6 +540,16 @@ export class ChatClient {
     for (const listener of this.listeners) listener();
   }
 }
+
+/** Undefined unless the bytes are an allowed type. The browser never sees a type the sender chose. */
+function openMedia(bytes: MediaBytes, seconds: number): ChatMessage["media"] {
+  const found = sniffMedia(bytes);
+  if (!found) return undefined;
+  const url = URL.createObjectURL(new Blob([bytes], { type: found.type }));
+  return { kind: found.kind, url, seconds: Math.min(MAX_VOICE_SECONDS, Math.max(0, Math.round(seconds) || 0)) };
+}
+
+const describe = (payload: MediaBytes) => `${Math.ceil(payload.length / 1024)} KB of encrypted data`;
 
 /** Stable, so unconfirmed messages stay last and in the order they were typed. */
 function sorted(messages: ChatMessage[]): ChatMessage[] {

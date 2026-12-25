@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { WebSocket, type RawData } from "ws";
 import { TokenBucket } from "./limits.js";
 import { log } from "./log.js";
-import type { ChatFrame, CloseReason, RoomFrame, ServerFrame } from "./protocol.js";
+import { sniffMedia } from "./media.js";
+import type { ChatFrame, CloseReason, MediaFrame, RemovedFrame, RoomFrame, SendErrorCode, ServerFrame } from "./protocol.js";
 import type { ChannelEvent, Member, Store } from "./store.js";
 import { isBody, parseFrame } from "./validate.js";
 
@@ -10,7 +11,11 @@ const AUTH_TIMEOUT_MS = 10_000;
 /** How long an open-room seat is kept for someone who disconnected. */
 const SEAT_GRACE_MS = 30_000;
 const PING_INTERVAL_MS = 25_000;
-const MAX_BUFFERED_BYTES = 1024 * 1024;
+/** Room for a few photos on a slow connection. */
+const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const UPLOAD_TIMEOUT_MS = 60_000;
+/** Unfinished uploads across all rooms, so they can't use up the memory. */
+const MAX_UPLOADING_BYTES = 64 * 1024 * 1024;
 const MAX_SOCKETS_PER_PARTICIPANT = 5;
 const MAX_CONSECUTIVE_REJECTIONS = 50;
 
@@ -23,6 +28,10 @@ export const CloseCode = {
   UNAUTHORIZED: 4001,
 } as const;
 
+type RoomEvent = ChatFrame | MediaFrame | RoomFrame | RemovedFrame;
+
+type Upload = { cid: string; seconds: number; bytes: Buffer; filled: number; timer: NodeJS.Timeout };
+
 type Connection = {
   id: string;
   socket: WebSocket;
@@ -34,7 +43,8 @@ type Connection = {
   /** Version of the people and votes when this socket joined. Older ones are ignored. */
   rev: number;
   /** Frames that arrive while the token is being checked. */
-  held: (ChatFrame | RoomFrame)[];
+  held: { frame: RoomEvent; bytes?: Buffer }[];
+  upload?: Upload;
   /** Keeps one participant's sends in order. */
   queue: Promise<void>;
 };
@@ -53,7 +63,9 @@ export class Hub {
   private readonly connections = new Set<Connection>();
   private readonly pingTimer = setInterval(() => this.pingAll(), PING_INTERVAL_MS).unref();
 
-  constructor(private readonly store: Store) {
+  private uploadingBytes = 0;
+
+  constructor(private readonly store: Store, private readonly mediaInOpenRooms: boolean) {
     store.onEvent = (roomId, event) => this.handleEvent(roomId, event);
     store.onInterrupted = () => this.disconnectAll();
   }
@@ -98,6 +110,10 @@ export class Hub {
     const { socket, member, room } = connection;
     if (socket.readyState !== WebSocket.OPEN) return;
 
+    if (isBinary && connection.upload && member && room) {
+      this.receiveChunk(connection, room, member, connection.upload, data as Buffer);
+      return;
+    }
     const frame = isBinary ? null : parseFrame(data.toString());
     if (frame?.type === "auth" && !room) {
       void this.authenticate(connection, frame.roomId, frame.token).catch((error) => {
@@ -112,20 +128,94 @@ export class Hub {
       return;
     }
 
-    const cid = frame.type === "send" ? frame.cid : "vote";
-    if (!this.bucketFor(room, member).take()) {
+    const cid = "cid" in frame ? frame.cid : frame.type;
+    const bucket = frame.type === "media"
+      ? this.bucketFor(room, `media:${member.participantId}`, 3, 0.1)
+      : this.bucketFor(room, member.participantId, 5, 2.5);
+    if (!bucket.take()) {
       connection.rejected += 1;
       if (connection.rejected > MAX_CONSECUTIVE_REJECTIONS) socket.close(CloseCode.POLICY);
       else this.send(connection, { type: "error", code: "rate_limited", cid });
       return;
     }
     connection.rejected = 0;
+    if (frame.type === "media") {
+      this.startUpload(connection, member, frame);
+      return;
+    }
     connection.queue = connection.queue.then(() => frame.type === "send"
       ? this.publish(connection, room, member, cid, frame.body)
-      : this.store.vote(room.id, member.tokenHash, frame.target).catch((error) => {
-        log("vote_failed", error);
+      : this.store[frame.type](room.id, member.tokenHash, frame.target).catch((error) => {
+        log(`${frame.type}_failed`, error);
         this.send(connection, { type: "error", code: "unavailable", cid });
       }));
+  }
+
+  private startUpload(
+    connection: Connection, member: Member, { cid, size, seconds }: { cid: string; size: number; seconds: number },
+  ): void {
+    const refuse = (code: SendErrorCode) => this.send(connection, { type: "error", code, cid });
+    if (connection.upload) return connection.socket.close(CloseCode.POLICY);
+    if (member.open && !this.mediaInOpenRooms) return refuse("media_off");
+    if (this.uploadingBytes + size > MAX_UPLOADING_BYTES) return refuse("unavailable");
+    this.uploadingBytes += size;
+    connection.upload = {
+      cid, seconds, bytes: Buffer.alloc(size), filled: 0,
+      timer: setTimeout(() => connection.socket.close(CloseCode.TRY_LATER), UPLOAD_TIMEOUT_MS),
+    };
+    this.send(connection, { type: "ready", cid });
+  }
+
+  private receiveChunk(connection: Connection, room: LocalRoom, member: Member, upload: Upload, chunk: Buffer): void {
+    if (chunk.length === 0 || upload.filled + chunk.length > upload.bytes.length) {
+      connection.socket.close(CloseCode.POLICY);
+      return;
+    }
+    upload.filled += chunk.copy(upload.bytes, upload.filled);
+    if (upload.filled < upload.bytes.length) return;
+    this.endUpload(connection);
+    connection.queue = connection.queue.then(() => this.relay(connection, room, member, upload));
+  }
+
+  private endUpload(connection: Connection): void {
+    if (!connection.upload) return;
+    clearTimeout(connection.upload.timer);
+    this.uploadingBytes -= connection.upload.bytes.length;
+    connection.upload = undefined;
+  }
+
+  /**
+   * Passes media straight to the sockets here, so it never touches Redis.
+   * shortcut: people connected to another server don't get it. Send it between
+   * servers directly before running more than one.
+   */
+  private async relay(
+    connection: Connection, room: LocalRoom, member: Member, { cid, seconds, bytes }: Upload,
+  ): Promise<void> {
+    const kind = sniffMedia(bytes)?.kind ?? null;
+    // Open rooms take only known types. Private rooms take only ciphertext, which looks like none.
+    if (member.open !== (kind !== null)) {
+      this.send(connection, { type: "error", code: "media_type", cid });
+      return;
+    }
+    try {
+      const at = Date.now();
+      const seq = await this.store.numberMedia(room.id, member.tokenHash, kind);
+      if (seq === "gone") return this.dismiss(connection, "gone");
+      if (seq === "limit") return this.send(connection, { type: "error", code: "media_limit", cid });
+      const frame: MediaFrame = {
+        type: "media", seq, cid, from: member.participantId, name: member.name, seconds, at,
+      };
+      for (const other of [...room.connections]) {
+        if (other === connection) continue;
+        if (other.member) this.deliver(other, frame, bytes);
+        else other.held.push({ frame, bytes });
+      }
+      this.send(connection, { type: "ack", cid, seq, at });
+    } catch (error) {
+      log("media_failed", error);
+      this.send(connection, { type: "error", code: "unavailable", cid });
+    }
   }
 
   private async authenticate(connection: Connection, roomId: string, token: string): Promise<void> {
@@ -154,9 +244,10 @@ export class Hub {
     room.expiryTimer ??= setTimeout(() => this.closeRoom(room, "expired"), expiresAt - Date.now());
     this.send(connection, {
       type: "welcome", participantId: member.participantId, name: member.name, expiresAt, now: Date.now(), seq,
+      media: !member.open || this.mediaInOpenRooms,
     });
-    for (const frame of connection.held) {
-      if (frame.type === "room" || frame.seq > seq) this.deliver(connection, frame);
+    for (const { frame, bytes } of connection.held) {
+      if (!("seq" in frame) || frame.seq > seq) this.deliver(connection, frame, bytes);
     }
     connection.held = [];
   }
@@ -186,11 +277,11 @@ export class Hub {
     }
     for (const connection of [...room.connections]) {
       if (connection.member) this.deliver(connection, event.frame);
-      else connection.held.push(event.frame);
+      else connection.held.push({ frame: event.frame });
     }
   }
 
-  private deliver(connection: Connection, frame: ChatFrame | RoomFrame): void {
+  private deliver(connection: Connection, frame: RoomEvent, bytes?: Buffer): void {
     if (frame.type === "room") {
       if (frame.rev < connection.rev) return;
       if (!frame.people.some(({ id }) => id === connection.member?.participantId)) {
@@ -199,6 +290,7 @@ export class Hub {
       }
     }
     this.send(connection, frame);
+    if (bytes && connection.socket.readyState === WebSocket.OPEN) connection.socket.send(bytes);
   }
 
   /**
@@ -241,6 +333,7 @@ export class Hub {
   }
 
   private leave(connection: Connection): void {
+    this.endUpload(connection);
     const { room, member } = connection;
     if (!room) return;
     if (member?.open) this.releaseSeatLater(room.id, member.tokenHash, connection.id);
@@ -254,12 +347,12 @@ export class Hub {
     this.store.unsubscribe(room.id).catch((error) => log("unsubscribe_failed", error));
   }
 
-  private bucketFor(room: LocalRoom, member: Member): TokenBucket {
+  private bucketFor(room: LocalRoom, key: string, burst: number, perSecond: number): TokenBucket {
     // Keyed by participant, so reconnecting does not refill it.
-    let bucket = room.buckets.get(member.participantId);
+    let bucket = room.buckets.get(key);
     if (!bucket) {
-      bucket = new TokenBucket(5, 2.5);
-      room.buckets.set(member.participantId, bucket);
+      bucket = new TokenBucket(burst, perSecond);
+      room.buckets.set(key, bucket);
     }
     return bucket;
   }

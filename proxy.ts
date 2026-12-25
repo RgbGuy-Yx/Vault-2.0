@@ -11,7 +11,8 @@ export function proxy(request: NextRequest) {
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`,
     // Animations and progress bars set inline style attributes.
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
+    "img-src 'self' data: blob:",
+    "media-src blob:",
     "font-src 'self'",
     `connect-src 'self' ${new URL(API_URL).origin} ${new URL(WS_URL).origin}${isDev ? " ws:" : ""}`,
     "object-src 'none'",

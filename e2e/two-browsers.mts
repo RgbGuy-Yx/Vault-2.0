@@ -47,10 +47,29 @@ async function assertPortFree(url: string): Promise<void> {
 }
 
 async function openBrowser(channel: string, problems: string[]): Promise<Page> {
-  const browser = await chromium.launch({ channel });
+  const browser = await chromium.launch({
+    channel, args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+  });
   browsers.push(browser);
-  const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
+  const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write", "microphone"] });
   const page = await context.newPage();
+  // Keeps every microphone stream and blob, to check that they are released and clean.
+  await page.addInitScript(() => {
+    const blobs: Blob[] = ((window as unknown as { blobs: Blob[] }).blobs = []);
+    const createObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = (blob: Blob) => {
+      blobs.push(blob);
+      return createObjectURL(blob);
+    };
+    const devices = navigator.mediaDevices;
+    const original = devices.getUserMedia.bind(devices);
+    const streams: MediaStream[] = ((window as unknown as { streams: MediaStream[] }).streams = []);
+    devices.getUserMedia = async (options) => {
+      const stream = await original(options);
+      streams.push(stream);
+      return stream;
+    };
+  });
   page.setDefaultTimeout(15_000);
   page.on("pageerror", (error) => problems.push(`${channel}: ${error.message}`));
   page.on("console", (message) => {
@@ -67,6 +86,33 @@ const say = async (page: Page, value: string) => {
   await page.getByLabel("Message", { exact: true }).fill(value);
   await page.keyboard.press("Enter");
 };
+const micTracks = (page: Page) => page.evaluate(() =>
+  (window as unknown as { streams: MediaStream[] }).streams.flatMap((s) => s.getTracks().map((t) => t.readyState)));
+const focused = (page: Page) => page.evaluate(() => document.activeElement?.getAttribute("aria-label"));
+const SECRET = "GPS 28.6139N 77.2090E";
+
+/** A large JPEG with a location in its metadata, like a phone photo. */
+async function phonePhoto(page: Page) {
+  const base64 = await page.evaluate(() => {
+    const canvas = Object.assign(document.createElement("canvas"), { width: 3000, height: 2000 });
+    const context = canvas.getContext("2d")!;
+    for (let i = 0; i < 400; i += 1) {
+      context.fillStyle = `hsl(${i * 37} 80% 50%)`;
+      context.fillRect((i * 131) % 3000, (i * 73) % 2000, 300, 200);
+    }
+    return canvas.toDataURL("image/jpeg", 0.9).split(",")[1]!;
+  });
+  const jpeg = Buffer.from(base64, "base64");
+  const exif = Buffer.concat([Buffer.from("Exif\0\0"), Buffer.from(SECRET)]);
+  const header = Buffer.from([0xff, 0xe1, 0, exif.length + 2]);
+  return { name: "holiday.jpg", mimeType: "image/jpeg", buffer: Buffer.concat([jpeg.subarray(0, 2), header, exif, jpeg.subarray(2)]) };
+}
+
+async function sendPhoto(page: Page) {
+  await page.getByLabel("Photo", { exact: true }).setInputFiles(await phonePhoto(page));
+  await page.getByRole("button", { name: "Send photo" }).click();
+}
+
 const shot = async (page: Page, name: string) => {
   if (SCREENSHOTS) await page.screenshot({ path: `${SCREENSHOTS}/${name}.png` });
 };
@@ -145,6 +191,64 @@ try {
   assert.equal(new Set(senders.filter((name) => name.toUpperCase() !== "YOU")).size, 1);
   console.log("ok - refreshing returns as the same participant");
 
+  await say(alice, Array.from({ length: 60 }, (_, i) => `Line ${i}`).join("\n"));
+  await bob.getByText("Line 59").waitFor();
+  await alice.locator("[role=log]").evaluate((log) => log.closest(".overflow-y-auto")!.scrollTo(0, 0));
+  await alice.getByRole("button", { name: "New messages" }).waitFor({ state: "hidden" });
+  await alice.getByLabel("Message", { exact: true }).fill("Look at this one");
+  await alice.getByRole("button", { name: "Send", exact: true }).click();
+  await text(bob, "Look at this one");
+  const mineBox = await alice.getByText("Look at this one", { exact: true }).boundingBox();
+  assert.ok(mineBox && mineBox.y > 64 && mineBox.y + mineBox.height < 720, "my message scrolls into view");
+  assert.equal(await focused(alice), "Message");
+  console.log("ok - sending keeps focus in the message box and shows the message");
+
+  await sendPhoto(alice);
+  assert.equal(await focused(alice), "Message");
+  const photo = bob.getByRole("button", { name: /^Photo from .* View full screen$/ });
+  await photo.click();
+  const full = bob.getByRole("dialog", { name: /^Photo from/ });
+  await full.waitFor();
+  await shot(bob, "photo-full");
+  assert.equal(await full.locator("img").evaluate((img: HTMLImageElement) => img.naturalWidth), 1600);
+  const [blob] = await bob.evaluate(() => Promise.all((window as unknown as { blobs: Blob[] }).blobs.map(
+    async (item) => ({ type: item.type, size: item.size, text: await item.text() }))));
+  assert.equal(blob!.type, "image/jpeg");
+  assert.ok(blob!.size > 10_000 && blob!.size <= 1_000_000);
+  assert.ok((await phonePhoto(alice)).buffer.includes(SECRET), "the original has a location");
+  assert.ok(!blob!.text.includes("GPS") && !blob!.text.includes("Exif"), "the sent photo doesn't");
+  await bob.getByRole("button", { name: "Close photo" }).click();
+  await full.waitFor({ state: "hidden" });
+  await shot(alice, "photo-sent");
+  console.log("ok - a photo is resized, stripped of its location, delivered and opens full screen");
+
+  assert.deepEqual(await micTracks(alice), [], "the microphone isn't touched before the button is");
+  await alice.getByRole("button", { name: "Voice note" }).click();
+  await text(alice, "0:02");
+  assert.deepEqual(await micTracks(alice), ["live"]);
+  await shot(alice, "recording");
+  await alice.getByRole("button", { name: "Cancel" }).click();
+  await sleep(300);
+  assert.deepEqual(await micTracks(alice), ["ended"], "cancel releases the microphone");
+  await alice.getByRole("button", { name: "Voice note" }).click();
+  await text(alice, "0:02");
+  await alice.getByRole("button", { name: "Stop" }).click();
+  await alice.getByRole("button", { name: "Send voice note" }).click();
+  const audio = bob.locator("audio");
+  await audio.waitFor();
+  assert.deepEqual(await micTracks(alice), ["ended", "ended"]);
+  const played = await audio.evaluate(async (element: HTMLAudioElement) => {
+    const { paused } = element;
+    element.muted = true;
+    await element.play();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    return { paused, time: element.currentTime };
+  });
+  assert.ok(played.paused, "it doesn't autoplay");
+  assert.ok(played.time > 0, "it plays in the other browser");
+  await shot(bob, "voice");
+  console.log("ok - a voice note records, cancels, plays elsewhere and releases the microphone");
+
   await bob.getByRole("button", { name: "Destroy room" }).click();
   await bob.getByRole("button", { name: "Destroy", exact: true }).click();
   await Promise.all([text(alice, "This room was destroyed."), text(bob, "This room was destroyed.")]);
@@ -154,6 +258,30 @@ try {
   await bob.getByRole("button", { name: "Open Link" }).click();
   await text(bob, "This room is gone.");
   console.log("ok - destroy closes the room for both, and its link stops working");
+
+  for (const page of [alice, bob]) {
+    await page.goto(APP);
+    await page.getByRole("button", { name: "Join a Room" }).click();
+    await page.getByRole("button", { name: "I'm 18 or older, join" }).click();
+    await page.getByLabel("Message", { exact: true }).waitFor();
+  }
+  await text(alice, "2 people");
+  await sendPhoto(alice);
+  await bob.getByText("Tap to view").waitFor();
+  await shot(bob, "photo-blurred");
+  await bob.getByRole("button", { name: /^Hidden photo/ }).click();
+  await bob.getByRole("button", { name: /View full screen$/ }).waitFor();
+  await bob.getByRole("button", { name: /^Report this photo/ }).click();
+  await text(bob, "You reported this.");
+  assert.equal(await bob.locator("[role=log] img").count(), 0);
+  await alice.getByRole("button", { name: "Voice note" }).click();
+  await alice.getByText("Your voice can reveal who you are").waitFor();
+  assert.deepEqual(await micTracks(alice), []);
+  await alice.getByRole("button", { name: "Record anyway" }).click();
+  await text(alice, "0:01");
+  assert.deepEqual(await micTracks(alice), ["live"]);
+  await alice.getByRole("button", { name: "Cancel" }).click();
+  console.log("ok - open rooms blur photos, hide reported ones and warn before a first voice note");
 
   assert.deepEqual(problems, []);
   console.log("ok - no page errors or blocked content in either browser");

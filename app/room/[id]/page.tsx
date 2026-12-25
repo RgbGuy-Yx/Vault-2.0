@@ -2,11 +2,13 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useParams, useRouter } from "next/navigation";
+import { MediaButtons } from "@/components/MediaButtons";
 import { MessageList } from "@/components/MessageList";
 import { useChat, useRemaining } from "@/hooks/useChat";
 import { createRoom, errorText } from "@/lib/api";
 import type { ChatMessage, ChatState } from "@/lib/chat-client";
 import { importKey } from "@/lib/crypto";
+import type { MediaBytes } from "@/lib/media";
 import { OPEN_ROOM, roomPath } from "@/lib/room-link";
 import type { CloseReason } from "@/server/src/protocol";
 
@@ -99,6 +101,7 @@ export default function RoomPage() {
   const [copied, setCopied] = useState<"yes" | "failed" | null>(null);
   const [createError, setCreateError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const messageBox = useRef<HTMLTextAreaElement | null>(null);
   const destroyDialog = useRef<HTMLDialogElement | null>(null);
 
   const hasUnread = !stickToBottom && messages.length > seenCount;
@@ -148,10 +151,17 @@ export default function RoomPage() {
     if (client?.send(draft)) {
       setDraft("");
       setStickToBottom(true);
+      messageBox.current?.focus();
     }
   };
 
+  const handleSendMedia = (bytes: MediaBytes, seconds: number) => {
+    if (client?.sendMedia(bytes, seconds)) setStickToBottom(true);
+    messageBox.current?.focus();
+  };
+
   const handleRetry = useCallback((messageKey: string) => client?.resend(messageKey), [client]);
+  const handleReport = useCallback((messageKey: string) => client?.report(messageKey), [client]);
 
   const handleDestroyRoom = () => {
     if (open) client?.vote("room");
@@ -299,7 +309,7 @@ export default function RoomPage() {
                   </section>
                 )}
                 {/* The opening text and the message box already give your name. */}
-                {(!quiet || messages.length > 1) && <MessageList messages={messages} canRetry={online} showPayload={showPayload} onRetry={handleRetry} />}
+                {(!quiet || messages.length > 1) && <MessageList messages={messages} open={open} canRetry={online} showPayload={showPayload} onRetry={handleRetry} onReport={handleReport} />}
               </div>
             </div>
 
@@ -318,6 +328,7 @@ export default function RoomPage() {
                 className="flex items-end gap-2 rounded-sm border border-white/15 bg-raised p-1.5 focus-within:border-white/40"
               >
                 <textarea
+                  ref={messageBox}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -355,6 +366,7 @@ export default function RoomPage() {
                   </label>
                 )}
                 {draft.length > MAX_LENGTH - 500 && <span className="tabular-nums">{MAX_LENGTH - draft.length} left</span>}
+                {state?.canSendMedia && <MediaButtons open={open} disabled={!online} onSend={handleSendMedia} />}
               </div>
             </div>
 
@@ -428,7 +440,7 @@ function FinalState({
     expired: ["This room has expired.", "The 10 minutes ran out, so the room was deleted."],
     destroyed: ["This room was destroyed.", "It was deleted for everyone."],
     full: ["This room is full.", "Private rooms lock when the second person joins."],
-    kicked: ["You were voted out.", "Most people in the room voted to remove you."],
+    kicked: ["You were removed.", "Other people in the room voted you out or reported what you sent."],
     gone: [
       "This room is gone.",
       "It may have expired, been destroyed or never existed. Open rooms also give up your seat if you are away too long.",

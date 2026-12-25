@@ -55,6 +55,8 @@ export const destroy = (url: string, roomId: string, token: string) =>
 export type Peer = {
   socket: WebSocket;
   frames: ServerFrame[];
+  /** Photos and voice notes received. */
+  binary: Buffer[];
   closeCode: () => number | null;
   send: (frame: unknown) => void;
   of: <T extends ServerFrame["type"]>(type: T) => Extract<ServerFrame, { type: T }>[];
@@ -66,8 +68,12 @@ export async function open(url: string, headers: Record<string, string> = {}): P
     headers: { Origin: ORIGIN, "X-Forwarded-For": newAddress(), ...headers },
   });
   const frames: ServerFrame[] = [];
+  const binary: Buffer[] = [];
   let code: number | null = null;
-  socket.on("message", (data) => frames.push(JSON.parse(String(data)) as ServerFrame));
+  socket.on("message", (data, isBinary) => {
+    if (isBinary) binary.push(data as Buffer);
+    else frames.push(JSON.parse(String(data)) as ServerFrame);
+  });
   socket.on("close", (closeCode) => (code = closeCode));
   await new Promise<void>((resolve, reject) => {
     socket.once("open", resolve);
@@ -77,6 +83,7 @@ export async function open(url: string, headers: Record<string, string> = {}): P
   return {
     socket,
     frames,
+    binary,
     closeCode: () => code,
     send: (frame) => socket.send(JSON.stringify(frame)),
     of: (type) => frames.filter((f) => f.type === type) as never,
