@@ -1,0 +1,22 @@
+# The API server. The web app runs on Vercel.
+services:
+  - type: web
+    name: vault-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci -w server && npm run build:server
+    # Not through npm, so SIGTERM reaches the server.
+    startCommand: node server/dist/index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 24.14.1
+      # Cloudflare's edge and Render's own proxies add three X-Forwarded-For entries:
+      # visitor, edge, internal. Render doesn't document this, so check it when live.
+      - key: TRUST_PROXY_HOPS
+        value: "3"
+      # Render asks for these when the service is created.
+      - key: REDIS_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

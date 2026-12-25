@@ -68,8 +68,9 @@ export async function startServer(config: Config) {
   }
 
   async function route(req: IncomingMessage, path: string): Promise<{ status: number; body?: unknown }> {
-    if (path === "/health" && req.method === "GET") {
-      return { status: store.healthy ? 200 : 503, body: { ok: store.healthy } };
+    // Always 200: a Redis outage must not make the host restart us. Some uptime monitors send HEAD.
+    if (path === "/health" && (req.method === "GET" || req.method === "HEAD")) {
+      return { status: 200, body: { redis: store.healthy } };
     }
     if (req.method !== "POST") throw new ApiError("not_found");
     if (!originAllowed(req)) throw new ApiError("forbidden");

@@ -121,6 +121,7 @@ test("large request bodies are refused", async (t) => {
 test("configuration refuses unsafe values without revealing them", () => {
   const good = { REDIS_URL: "rediss://default:hunter2@x.upstash.io:6379", ALLOWED_ORIGINS: "https://vault.example" };
   assert.equal(loadConfig(good).port, 4000);
+  assert.equal(loadConfig({ ...good, PORT: "10000" }).port, 10000);
   const rest = { UPSTASH_REDIS_REST_URL: "https://x.upstash.io", UPSTASH_REDIS_REST_TOKEN: "hunter2" };
   assert.equal(loadConfig({ ...rest, ALLOWED_ORIGINS: good.ALLOWED_ORIGINS }).redisUrl, good.REDIS_URL);
   for (const [bad, message] of [

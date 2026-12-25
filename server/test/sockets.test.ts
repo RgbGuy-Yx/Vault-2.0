@@ -161,7 +161,10 @@ test("a Redis outage fails sends cleanly, and the server recovers", async (t) =>
   alice.send({ type: "send", cid, body: body("lost") });
   await until(() => alice.of("error").length === 1, "error reply");
   assert.deepEqual(alice.of("error"), [{ type: "error", code: "unavailable", cid }]);
-  assert.equal((await fetch(`${url}/health`)).status, 503);
+  const health = await fetch(`${url}/health`);
+  assert.equal(health.status, 200, "the server itself is still up");
+  assert.deepEqual(await health.json(), { redis: false });
+  assert.equal((await fetch(`${url}/health`, { method: "HEAD" })).status, 200);
 
   link.restore();
   await untilHealthy(url);

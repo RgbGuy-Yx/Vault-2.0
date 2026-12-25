@@ -32,7 +32,7 @@ export async function start(t: TestContext, overrides: Partial<Config> = {}) {
 
 export async function untilHealthy(url: string): Promise<void> {
   for (let i = 0; i < 300; i += 1) {
-    if ((await fetch(`${url}/health`)).ok) return;
+    if (((await (await fetch(`${url}/health`)).json()) as { redis: boolean }).redis) return;
     await sleep(20);
   }
   throw new Error("Server is not healthy. Is Redis running? Try: npm run redis");

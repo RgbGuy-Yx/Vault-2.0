@@ -48,8 +48,8 @@ npm run build && npm start
 | `ALLOWED_ORIGINS` | Server | Exact web app origins, separated by commas |
 | `REDIS_URL` | Server | Must be `rediss://` unless Redis is on localhost |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Server | Used together when `REDIS_URL` is not set |
-| `TRUST_PROXY_HOPS` | Server, optional | Reverse proxies in front of it. **Set to 1 behind Caddy**, or all visitors share one rate limit |
-| `API_PORT`, `API_HOST` | Server, optional | Default `4000` and `0.0.0.0` |
+| `TRUST_PROXY_HOPS` | Server, optional | Reverse proxies in front of it. **3 on Render**. Too low and visitors share rate limits; too high and they can be dodged |
+| `PORT`, `API_HOST` | Server, optional | Default `4000` and `0.0.0.0` |
 
 ## Checks
 
@@ -72,6 +72,6 @@ Every request needs an allowed `Origin`. Types are in `server/src/protocol.ts`.
 | `POST /api/rooms/:id/join` | Takes a seat in a private room and returns the session |
 | `POST /api/rooms/random/join` | Takes a seat in a random open room, or a new one |
 | `POST /api/rooms/:id/destroy` | Private rooms only. Needs `Authorization: Bearer <token>` |
-| `GET /health` | 200 when connected to Redis. Sends no Redis commands |
+| `GET /health` | Always 200 while the server runs. The body says whether Redis is connected. Sends no Redis commands |
 
 The WebSocket is at `/ws`. The first frame must be `{"type":"auth","roomId","token"}`.

@@ -64,7 +64,7 @@ function redisUrl(env: Env): string {
 export function loadConfig(env: Env): Config {
   return {
     host: env.API_HOST?.trim() || "0.0.0.0",
-    port: integer(env, "API_PORT", 4000, 65535),
+    port: integer(env, "PORT", 4000, 65535),
     redisUrl: redisUrl(env),
     allowedOrigins: parseOrigins(required(env, "ALLOWED_ORIGINS")),
     trustProxyHops: integer(env, "TRUST_PROXY_HOPS", 0, 10),
