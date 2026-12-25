@@ -159,7 +159,7 @@ try {
     assert.equal(await own.count(), 1);
   }
   assert.match(await alice.getByText(/^0?9:\d\d$/).last().innerText(), /9:\d\d/);
-  const sendBox = await alice.getByRole("button", { name: "Send" }).boundingBox();
+  const sendBox = await alice.getByRole("button", { name: "Voice note" }).boundingBox();
   assert.ok(sendBox && sendBox.y + sendBox.height <= 720, "the message box fits on a 720p screen");
   await shot(alice, "chat");
   console.log("ok - both browsers chat, and each sees only its own message as its own");
@@ -196,6 +196,7 @@ try {
   await alice.locator("[role=log]").evaluate((log) => log.closest(".overflow-y-auto")!.scrollTo(0, 0));
   await alice.getByRole("button", { name: "New messages" }).waitFor({ state: "hidden" });
   await alice.getByLabel("Message", { exact: true }).fill("Look at this one");
+  assert.equal(await alice.getByRole("button", { name: "Voice note" }).count(), 0, "Send replaces the microphone");
   await alice.getByRole("button", { name: "Send", exact: true }).click();
   await text(bob, "Look at this one");
   const mineBox = await alice.getByText("Look at this one", { exact: true }).boundingBox();

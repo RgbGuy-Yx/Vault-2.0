@@ -95,6 +95,8 @@ export default function RoomPage() {
   const presence = online ? (waiting ? "Only you" : `${people.length} people`) : STATUS_TEXT[phase];
 
   const [draft, setDraft] = useState("");
+  const hasDraft = draft.trim().length > 0;
+  const canSendMedia = state?.canSendMedia ?? false;
   const [stickToBottom, setStickToBottom] = useState(true);
   const [seenCount, setSeenCount] = useState(0);
   const [showPayload, setShowPayload] = useState(false);
@@ -343,13 +345,16 @@ export default function RoomPage() {
                   placeholder={online ? `Message as ${state?.name}` : "Type now, send once connected"}
                   className="field-sizing-content max-h-36 min-h-11 min-w-0 flex-1 resize-none bg-transparent px-3 py-2.5 leading-6 placeholder:text-quiet focus:outline-none"
                 />
-                <button
-                  type="submit"
-                  disabled={!online || draft.trim().length === 0}
-                  className="h-11 rounded-sm bg-accent px-5 font-semibold text-black hover:bg-white disabled:bg-white/8 disabled:text-quiet"
-                >
-                  Send
-                </button>
+                {canSendMedia && <MediaButtons open={open} showMic={!hasDraft} disabled={!online} onSend={handleSendMedia} />}
+                {(hasDraft || !canSendMedia) && (
+                  <button
+                    type="submit"
+                    disabled={!online || !hasDraft}
+                    className="h-11 rounded-sm bg-accent px-5 font-semibold text-black hover:bg-white disabled:bg-white/8 disabled:text-quiet"
+                  >
+                    Send
+                  </button>
+                )}
               </form>
               <div className="mt-2 flex min-h-6 items-center justify-between gap-4 text-[13px] text-quiet">
                 {open ? (
@@ -366,7 +371,6 @@ export default function RoomPage() {
                   </label>
                 )}
                 {draft.length > MAX_LENGTH - 500 && <span className="tabular-nums">{MAX_LENGTH - draft.length} left</span>}
-                {state?.canSendMedia && <MediaButtons open={open} disabled={!online} onSend={handleSendMedia} />}
               </div>
             </div>
 
